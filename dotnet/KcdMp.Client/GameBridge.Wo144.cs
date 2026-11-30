@@ -343,7 +343,25 @@ public partial class GameBridge
         var http = _httpForMenu;
         if (http is null) return;
         string name = $"kcd2mp_{id}";
+        // bench: the DLL answers with the body's own soul (WO-147 op 3) -- the soul list is ~150 MB of XML built on the game's main thread
+        if (f.Length >= 3 && uint.TryParse(f[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint eid) && eid != 0)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var g = await _combat.Wo147SoulGuidOfEidAsync(eid);
+            if (g is Guid gg && Wo144Rules.SoulsWithEntityKey([gg], f[1]).Count == 1)
+            {
+                var byName0 = await http.ReadGhostSoulGuidAsync(name);
+                http.LiveSouls[name] = gg;
+                Interlocked.Increment(ref _w144LiveSoulsMapped);
+                _ghostSoulGuidCache.TryRemove(id, out _);
+                Console.WriteLine($"[appearance] ghost {id}: the live avatar's soul {gg.ToString()[..8]} from the body itself in {sw.ElapsedMilliseconds} ms (by name: {(byName0 == gg ? "the same" : byName0?.ToString()[..8] ?? "no answer")})");
+            }
+            else Console.WriteLine($"[appearance] ghost {id}: the body's soul {g?.ToString() ?? "none"} does not carry the key {f[1]} -- {name} stays addressed by name (tried again)");
+            return;
+        }
+        var swL = System.Diagnostics.Stopwatch.StartNew();
         var keys = await http.ReadSoulKeysAsync();
+        Console.WriteLine($"BENCH soul list read: {(keys is null ? "FAILED" : keys.Count.ToString())} in {swL.ElapsedMilliseconds} ms");
         if (keys is null) { Console.WriteLine($"[appearance] ghost {id}: the soul list could not be read -- {name} stays addressed by name (tried again)"); return; }
         var live = Wo144Rules.SoulsWithEntityKey(keys, f[1]);
         if (live.Count != 1)

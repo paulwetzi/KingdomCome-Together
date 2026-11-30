@@ -1097,6 +1097,15 @@ bool parse_bind(const uint8_t* body, size_t len, BindRequest* out) {
 }
 
 // ---- main thread --------------------------------------------------------------
+static std::atomic<bool> g_benchFigFree{false};
+static std::atomic<int> g_benchMaxBound{0};
+void bench_fig_free(bool on) { g_benchFigFree = on; }
+void bench_max_bound(int n) { g_benchMaxBound = n; }
+static bool figure_name(const char* n) {
+    if (!n || _strnicmp(n, "kcd2mp_", 7) != 0 || !n[7]) return false;
+    for (const char* d = n + 7; *d; ++d) if (*d < '0' || *d > '9') return false;
+    return true;
+}
 uint8_t bind_main(const BindRequest& req) {
     const std::string key = lower(req.name);
     if (!req.on) {
@@ -1153,7 +1162,7 @@ uint8_t bind_main(const BindRequest& req) {
     }
     if (noPhys) c_bindNoPhys.fetch_add(1, std::memory_order_relaxed);
     if (parent) c_bindParented.fetch_add(1, std::memory_order_relaxed);
-    if (g_bound.find(key) == g_bound.end() && g_bound.size() >= kMaxBound) return refuse(kTableFull, "");
+    if (g_bound.find(key) == g_bound.end() && g_bound.size() >= (g_benchMaxBound > 0 ? static_cast<size_t>(g_benchMaxBound.load()) : kMaxBound) && !(g_benchFigFree && figure_name(req.name))) return refuse(kTableFull, "");
 
     const double now = now_s();
     // WO-214 B (one_bind): a bind asked again for a body bound to that same entity changes nothing -- the field re-bound bound bodies

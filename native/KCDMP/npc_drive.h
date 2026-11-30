@@ -73,6 +73,8 @@ const char* reason_name(uint8_t r);
 // after engine::resolve() is possible. Logs one WO118-NATIVE line either way.
 void install();
 bool armed();
+void bench_fig_free(bool on);
+void bench_max_bound(int n);
 
 // ---- pipe thread: parse + queue, no engine access ----------------------------
 // 0x10: [count:1]{[src:1][nameLen:1][name][x:4f][y:4f][z:4f][rot:4f][flags:1]

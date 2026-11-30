@@ -102,6 +102,7 @@ constexpr size_t kMaxReplyBytes = 8000;   // well under the pipe's uint16 payloa
 // nothing. anchorCount must be >= 1 and is not bounds-checked beyond that --
 // callers control it (the pipe caps it, see pipe_server.h).
 bool scan(const Anchor* anchors, int anchorCount, float radius, ScanResult* out);
+void bench_near_first(bool on);
 
 // WO-127 (leash recorder): the same walk and the same gates as scan(), handing
 // each NPC/NPC_Female/Horse within radius of any anchor to `visit` instead of

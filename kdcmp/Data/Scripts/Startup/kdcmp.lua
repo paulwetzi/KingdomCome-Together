@@ -8807,6 +8807,7 @@ local function mp_npc_rescan()
             mp_log(string.format("MP-NPCSCAN dir=consume verdict=fallback reason=%s",
                 KCD2MP._nativeScan.at and "stale" or "never-received"))
         end
+        if KCD2MP.BENCH_FB_CAP and underHostAuthority then cap = KCD2MP.wo1025.npcTrackMax or 200 end   -- bench
         for _, a in ipairs(anchors) do
             for _, e in ipairs(System.GetEntitiesInSphere(a, exitRadius) or {}) do
                 local key = e.id or e
@@ -10164,6 +10165,7 @@ function KCD2MP_NpcPuppetTick(arg, gen)
     end
 
     local any = false
+    local released = 0
     for name, p in pairs(KCD2MP.npcPuppets) do
         pcall(function()
             -- Release on silence: the engine restores the NPC to its own
@@ -10172,8 +10174,9 @@ function KCD2MP_NpcPuppetTick(arg, gen)
             -- The backlog fix: while the agent's word is fresh, the stream is silent when the agent says so
             -- (it sees the samples arrive; this mod sees them only once the agent's queue hands them on);
             -- its own 3 s clock rule decides when the agent is gone or mp_npc_catchup is off.
-            if KCD2MP_NpcSilenceRelease(name, p, now)
+            if released < (KCD2MP.NPC_RELEASE_PER_TICK or 1000000) and KCD2MP_NpcSilenceRelease(name, p, now)
                and not (KCD2MP_W138KeepSilent and KCD2MP_W138KeepSilent(name)) then
+                released = released + 1
                 ns.silent[name] = nil
                 KCD2MP_NpcReplicaDemote(name, "silence")   -- WO-104: the NPC returns before the puppet is dropped
                 KCD2MP_NpcNativeSync(name, p, nil, false, "silence")   -- WO-118
@@ -18405,7 +18408,8 @@ function KCD2MP_W144AvatarKey(id)
     pcall(function() guid = e:GetGUID() end)
     if type(guid) ~= "table" then return false end
     local function le(v) v = tonumber(v) or 0; return string.format("%02x%02x", v % 256, math.floor(v / 256) % 256) end
-    KCD2MP_EmitEvent("w144_avatar", id .. " " .. le(guid.value0) .. le(guid.value1) .. le(guid.value2) .. le(guid.value3))
+    local eid = KCD2MP.BENCH_SOULFIX and string.match(tostring(e.id), "(%x+)%s*$") or nil
+    KCD2MP_EmitEvent("w144_avatar", id .. " " .. le(guid.value0) .. le(guid.value1) .. le(guid.value2) .. le(guid.value3) .. (eid and (" " .. eid) or ""))
     return true
 end
 
@@ -21904,7 +21908,18 @@ function KCD2MP_W160MountReady(ghost, horse)
     pcall(function() gp = ghost.entity:GetWorldPos() end)
     if gp then
         local d = math.sqrt((gp.x - hp.x) ^ 2 + (gp.y - hp.y) ^ 2)
-        if d > w.mountReachM then return false, string.format("horse-%.0f-m-from-the-rider", d) end
+        if d > w.mountReachM then
+            local sn = ""
+            pcall(function() sn = tostring(horse:GetName()) end)
+            if KCD2MP.BENCH_STANDIN and string.find(sn, "^kcd2mp_horse_") then
+                local ground = gp.z - 1.55
+                pcall(function() ground = math.max(System.GetTerrainElevation({ x = gp.x, y = gp.y, z = 0 }), gp.z - 1.55) end)
+                pcall(function() horse:SetWorldPos({ x = gp.x, y = gp.y, z = ground }) end)
+                mp_log(string.format("BENCH-STANDIN %s moved %.0f m to its rider", sn, d))
+                return false, "stand-in-brought-to-the-rider"
+            end
+            return false, string.format("horse-%.0f-m-from-the-rider", d)
+        end
     end
     return true, nil
 end
@@ -27160,13 +27175,80 @@ do
 
     -- 5.3 (both): the game's own forgetting, to every NPC near this player that can hold a crime of his:
     -- running brains take it at once; a paused guard copy (a joiner's) gets its brain back for 1.5 s.
+    -- WO-212: this message to a whole town in one frame stopped the game's frame loop for good (a city save, 300 m at once); the same
+    -- 1544 NPCs a few per tick ran without a stall. So the nearest ones hear it now, guards first, and the rest follow in small steps.
+    local W151_FORGET_NOW, W151_FORGET_STEP, W151_FORGET_STEP_MS = 120, 4, 100
+
+    local function w151ForgetSend(e)
+        local t = nil
+        pcall(function() t = XGenAIModule.MakeTableFromType("crime:forgetCrimesData") end)
+        if not t then return false end
+        pcall(function() t.self = e.this.id end)
+        return (pcall(function() XGenAIModule.SendMessageToEntityData(e.this.id, "crime:forgetCrimesData", t) end))
+    end
+
+    local function w151ForgetRepause(woke)
+        if #woke == 0 then return end
+        Script.SetTimer(1500, function()
+            for _, n in ipairs(woke) do
+                if KCD2MP._npcPaused and KCD2MP._npcPaused[n] then pcall(System.ExecuteCommand, "wh_ai_PauseNPC " .. n) end
+            end
+        end)
+    end
+
+    local function w151ForgetDrain()
+        local q = W.forgetQueue
+        if not q then return end
+        W.forgetDrainAt = os.clock()
+        local done, woke = 0, {}
+        while done < W151_FORGET_STEP and q.i < #q.ids do
+            q.i = q.i + 1
+            local id = q.ids[q.i]
+            q.pending[tostring(id)] = nil
+            local e = nil
+            pcall(function() e = System.GetEntity(id) end)
+            if e and e.this then
+                local name = nil
+                pcall(function() name = e:GetName() end)
+                if name and KCD2MP._npcPaused and KCD2MP._npcPaused[name] then
+                    pcall(System.ExecuteCommand, "wh_ai_ResumeNPC " .. name)
+                    woke[#woke + 1] = name
+                end
+                if w151ForgetSend(e) then
+                    q.sent = q.sent + 1
+                    W.crimeStats.forgetNpcs = W.crimeStats.forgetNpcs + 1
+                end
+                done = done + 1
+            end
+        end
+        w151ForgetRepause(woke)
+        if q.i >= #q.ids then
+            W.forgetQueue = nil
+            W.forgetDrainAt = nil
+            mp_log(string.format("WO151-CRIME forget spread done: %d more NPC(s)", q.sent))
+        end
+    end
+
+    -- One running chain: a new one (after a level load dropped the timer) ends the old one.
+    local function w151ForgetStartDrain()
+        W.forgetChain = (W.forgetChain or 0) + 1
+        W.forgetDrainAt = os.clock()
+        local chain = W.forgetChain
+        local function step()
+            if chain ~= W.forgetChain then return end
+            w151ForgetDrain()
+            if W.forgetQueue then Script.SetTimer(W151_FORGET_STEP_MS, step) end
+        end
+        Script.SetTimer(W151_FORGET_STEP_MS, step)
+    end
+
     function KCD2MP_W151Forget(radiusM, why)
         local pp = nil
         pcall(function() pp = player:GetWorldPos() end)
         if not pp then return 0 end
         local ents = {}
         pcall(function() ents = System.GetEntitiesInSphere(pp, radiusM or 150) or {} end)
-        local sent, woke = 0, {}
+        local rows = {}
         for _, e in ipairs(ents) do
             if (e.class == "NPC" or e.class == "NPC_Female") and not (KCD2MP_W139IsAvatar and KCD2MP_W139IsAvatar(e)) and e.this then
                 local name = nil
@@ -27175,28 +27257,38 @@ do
                 local guard = false
                 pcall(function() guard = e.soul:HasScriptContext("crime_isAuthority") == true end)
                 if not paused or guard then
-                    if paused then pcall(System.ExecuteCommand, "wh_ai_ResumeNPC " .. name); woke[#woke + 1] = name end
-                    local t = nil
-                    pcall(function() t = XGenAIModule.MakeTableFromType("crime:forgetCrimesData") end)
-                    if t then
-                        pcall(function() t.self = e.this.id end)
-                        local ok = pcall(function() XGenAIModule.SendMessageToEntityData(e.this.id, "crime:forgetCrimesData", t) end)
-                        if ok then sent = sent + 1 end
-                    end
+                    local d = 0
+                    pcall(function() local w = e:GetWorldPos(); d = (w.x - pp.x) ^ 2 + (w.y - pp.y) ^ 2 + (w.z - pp.z) ^ 2 end)
+                    rows[#rows + 1] = { e = e, name = name, paused = paused, guard = guard, d = d }
                 end
             end
         end
-        if #woke > 0 then
-            Script.SetTimer(1500, function()
-                for _, n in ipairs(woke) do
-                    if KCD2MP._npcPaused and KCD2MP._npcPaused[n] then pcall(System.ExecuteCommand, "wh_ai_PauseNPC " .. n) end
+        table.sort(rows, function(a, b)
+            if a.guard ~= b.guard then return a.guard end
+            return a.d < b.d
+        end)
+        local sent, woke, later = 0, {}, 0
+        for i, r in ipairs(rows) do
+            if i <= (KCD2MP.BENCH_FORGET_NOW or 1000000) then
+                if r.paused then pcall(System.ExecuteCommand, "wh_ai_ResumeNPC " .. r.name); woke[#woke + 1] = r.name end
+                if w151ForgetSend(r.e) then sent = sent + 1 end
+            else
+                local q = W.forgetQueue
+                if not q then q = { ids = {}, pending = {}, i = 0, sent = 0 }; W.forgetQueue = q end
+                local id = r.e.id
+                if id ~= nil and not q.pending[tostring(id)] then
+                    q.pending[tostring(id)] = true
+                    q.ids[#q.ids + 1] = id
+                    later = later + 1
                 end
-            end)
+            end
         end
+        w151ForgetRepause(woke)
+        if W.forgetQueue and os.clock() - (W.forgetDrainAt or -100) > 2.0 then w151ForgetStartDrain() end   -- none running
         W.crimeStats.forgets = W.crimeStats.forgets + 1
         W.crimeStats.forgetNpcs = W.crimeStats.forgetNpcs + sent
-        mp_log(string.format("WO151-CRIME forget why=%s npcs=%d woke_guard_copies=%d radius_m=%.0f -- the game's own crime:forgetCrimesData", tostring(why), sent, #woke, radiusM or 150))
-        return sent
+        mp_log(string.format("WO151-CRIME forget why=%s npcs=%d woke_guard_copies=%d radius_m=%.0f later=%d -- the game's own crime:forgetCrimesData", tostring(why), sent, #woke, radiusM or 150, later))
+        return sent + later
     end
 
     -- ---- Phase 3.2: a living NPC through the quest carry --------------------------------------------------

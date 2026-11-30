@@ -2,6 +2,8 @@
 // GPLv3 section 7 additional terms: NOTICE. This project's own code only; Kingdom Come: Deliverance II and its
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 #include "wo141.h"
+#include "npc_scan.h"
+#include "npc_drive.h"
 #include "carry_out.h"
 #include "wo208.h"
 #include "wo209.h"
@@ -1266,6 +1268,9 @@ void research_watch() {
         else if (!std::strcmp(verb, "applyon")) { g_applyOn = true; logf("WO141-R apply on (research)"); }
         else if (!std::strcmp(verb, "captureon")) { g_captureNpcs = true; g_capturePlayer = true; logf("WO141-R capture on (research)"); }
         else if (!std::strcmp(verb, "stances")) { for (int i = 0; i < 8; ++i) logf("WO141-R stance %d = %s", i, stance_label(i)); }
+        else if (k >= 2 && !std::strcmp(verb, "bnear")) { npcscan::bench_near_first(atoi(a1) != 0); logf("BENCH near_first=%d", atoi(a1)); }
+        else if (k >= 2 && !std::strcmp(verb, "bfig")) { npcdrive::bench_fig_free(atoi(a1) != 0); logf("BENCH fig_free=%d", atoi(a1)); }
+        else if (k >= 2 && !std::strcmp(verb, "bmax")) { npcdrive::bench_max_bound(atoi(a1)); logf("BENCH max_bound=%d", atoi(a1)); }
         else if (k >= 2 && !std::strcmp(verb, "unst")) logf("WO141-R unstance '%s' = %d", a1, unstance_id(a1));
         else if (k >= 3 && !std::strcmp(verb, "frag")) {   // frag <entity> <fragment spec>: the native action path (combat swings')
             void* fe = entity_by_name(a1);
