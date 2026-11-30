@@ -699,6 +699,23 @@ do
     check("j: no Lua errors", #ERRS == 0, ERRS[1])
 end
 
+-- k: Crimes off keeps clearing (field 2026-11-28: "the first time it works, then not")
+do
+    local calls = {}
+    local realForget = KCD2MP_W151Forget
+    KCD2MP_W151Forget = function(r, why) calls[#calls + 1] = { r = r, why = why }; return 0 end
+    player = player or {}
+    KCD2MP.w212.crimesOff = false
+    KCD2MP_W212SetCrimesOff("on")
+    for _ = 1, 65 do NOW = NOW + 1; KCD2MP.w212.tickAt = -100; KCD2MP_W212Tick() end
+    local big, near = 0, 0
+    for _, c in ipairs(calls) do if c.r == 1500 then big = big + 1 elseif c.r and c.r <= 150 then near = near + 1 end end
+    check("k: Crimes off: the big clear on switching on and again every 30 s", big >= 3, big)
+    check("k: Crimes off: the near forget runs all the time", near >= 10, near)
+    KCD2MP_W212SetCrimesOff("off")
+    KCD2MP_W151Forget = realForget
+end
+
 -- Summary, in the shared driver's contract (Test-NpcSmoothSynthetic.ps1 reads the global OUT).
 local pass, fail = 0, 0
 for _, r in ipairs(RESULTS) do if r:sub(1, 4) == "PASS" then pass = pass + 1 else fail = fail + 1 end end

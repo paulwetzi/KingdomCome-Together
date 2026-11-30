@@ -21491,6 +21491,8 @@ function KCD2MP_W212KeysDone(result, why)
     mp_log(string.format("WO212-KEYS release why=%s result=%s filter_now=%s", tostring(why), tostring(result), tostring(KCD2MP_W212KeysBlocked())))
 end
 
+local w212Forget   -- defined below (the clear the menu and the switch share)
+
 function KCD2MP_W212Tick()
     local w = KCD2MP.w212
     local now = os.clock()
@@ -21512,15 +21514,23 @@ function KCD2MP_W212Tick()
             w.assertAt = now
             KCD2MP_EmitEvent("w212_crime", "off")
         end
+        -- Field 2026-11-28 (both players): "the first time it works, then not". Switching on does the big clear (1500 m, the record at
+        -- the host); after that only the NPCs within 60 m forgot, every 5 s, and a joiner's game forgot nothing at all. Now the big
+        -- clear is repeated every 30 s for as long as the switch is on, the near one runs every 5 s on the host and every 10 s on a
+        -- joiner too (its paused guards are woken for the forget and paused again, WO-151's own way).
         local joiner = KCD2MP_W139JoinerActive and KCD2MP_W139JoinerActive()
-        if not joiner and now - w.forgetAt >= 5.0 then   -- a joiner's paused guards are only woken for a real crime
+        if now - w.forgetAt >= (joiner and 10.0 or 5.0) then
             w.forgetAt = now
-            if KCD2MP_W151Forget then pcall(KCD2MP_W151Forget, 60, "crimes-off") end   -- near only: this runs for as long as the switch is on
+            if KCD2MP_W151Forget then pcall(KCD2MP_W151Forget, joiner and 100 or 150, "crimes-off") end
+        end
+        if now - (w.bigAt or now) >= 30.0 then
+            w.bigAt = now
+            w212Forget("crimes-off-keep")
         end
     end
 end
 
-local function w212Forget(why)
+w212Forget = function(why)
     local n = 0
     if KCD2MP_W151Forget then
         local ok, r = pcall(KCD2MP_W151Forget, 1500, why)
@@ -21544,7 +21554,7 @@ function KCD2MP_W212SetCrimesOff(arg)
     local w = KCD2MP.w212
     if v ~= nil and v ~= w.crimesOff then
         w.crimesOff = v
-        if v then w212Forget("crimes-off-on") end
+        if v then w212Forget("crimes-off-on"); w.bigAt = os.clock() end
         KCD2MP_EmitEvent("w212_crime", v and "off" or "on")
     end
     mp_log("WO212-TOGGLE mp_crimes_off " .. (w.crimesOff and "on" or "off"))
@@ -21968,7 +21978,7 @@ KCD2MP.w160.mountStats = KCD2MP.w160.mountStats or { ready = 0, waited = 0, refu
 --   any other camera (a dialogue, a cutscene, the death camera): Henry is not drawn at all, the copy is
 -- Henry's parts are hidden by name: the DLL reads them (fs_attach), because they follow what he wears. mp_own_figure off: as before.
 --   FS-SELF view=own|other|off   FS-SELF spawned|removed
--- PARKED (Paul, 2026-11-26): the own figure on the own screen (Henry hidden, the copy in dialogues and cutscenes, hands, lips) made
+-- PARKED (field, 2026-11-26): the own figure on the own screen (Henry hidden, the copy in dialogues and cutscenes, hands, lips) made
 -- the game worse -- talks that would not start, a fall through the floor at a wash tub, black dialogue cameras. The code stays for
 -- later; with this false nothing of it runs and the menu does not offer it. The partner still sees the chosen figure (that is the
 -- avatar's own path, not this one), the voice presets stay.
@@ -22315,7 +22325,19 @@ function KCD2MP_W160MountReady(ghost, horse)
     pcall(function() gp = ghost.entity:GetWorldPos() end)
     if gp then
         local d = math.sqrt((gp.x - hp.x) ^ 2 + (gp.y - hp.y) ^ 2)
-        if d > w.mountReachM then return false, string.format("horse-%.0f-m-from-the-rider", d) end
+        if d > w.mountReachM then
+            -- fixed-soul build (field 2026-11-28: the rider stood on the horse): the stand-in is the mod's own horse -- it is brought to
+            -- its rider instead of the mount being refused for good (the rider then stood at saddle height, on nothing). On the ground
+            -- under the rider: the terrain there, or the rider's height less the seat (1.55 m measured) when that is higher (a bridge).
+            if KCD2MP_FsRideIsStandIn and KCD2MP_FsRideIsStandIn(horse) then
+                local ground = gp.z - 1.55
+                pcall(function() ground = math.max(System.GetTerrainElevation({ x = gp.x, y = gp.y, z = 0 }), gp.z - 1.55) end)
+                pcall(function() horse:SetWorldPos({ x = gp.x, y = gp.y, z = ground }) end)
+                mp_log(string.format("FS-RIDE stand-in %s moved %.0f m to its rider (no mount that far)", tostring(horse:GetName()), d))
+                return false, "stand-in-brought-to-the-rider"
+            end
+            return false, string.format("horse-%.0f-m-from-the-rider", d)
+        end
     end
     return true, nil
 end
@@ -29244,7 +29266,7 @@ do
     local function pfont(s, colour, size) return "<font size='" .. size .. "' color='" .. colour .. "'>" .. s .. "</font>" end
 
     -- v = { title, sub, rows = { { text, sel, head, dim } }, help = { lines }, foot }. True = the panel shows it.
-    -- No flicker (Paul, 2026-11-26: "das Flackern nervt"): a push replays the card's fade, so the panel holds a fixed PAGE of
+    -- No flicker (field, 2026-11-26): a push replays the card's fade, so the panel holds a fixed PAGE of
     -- PANEL_ROWS rows (padded, every row one size, so each row sits at the same place on screen) and is pushed again only when the
     -- page or a value on it changes. The chosen row is marked by "<<" drawn beside the frame and the help is drawn under it, both
     -- with System.DrawText every frame (no fade). DrawText works in screen pixels (r_Width x r_Height), not in the render size;
