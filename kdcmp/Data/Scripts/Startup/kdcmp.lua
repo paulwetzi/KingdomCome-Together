@@ -2925,13 +2925,58 @@ TUNE.NPC_NATIVE_BIND_WAIT_S = 1.0 -- a fresh puppet waits this long for its firs
 -- followed a native-to-legacy hand-over by 0.3-6.7 s), not an NPC's own brain.
 TUNE.NPC_NATIVE_UNBIND_HOLD_S = 1.5
 
+-- PR11 patience (2026-11-14, joiner session 21:47-21:53): the heartbeat and the bind's answer reach Lua through the
+-- agent's single pipe lane to the DLL, where background calls wait behind the relay frames' calls (MP-W207-Q
+-- pipe_bg_ms: p50 0.08-0.36 s, p90 2.6-2.9 s, p99 4.9-5.6 s over three sessions). With a 3.0 s limit the heartbeat
+-- went "stale" 9 times in 6 minutes and every one of those unbound EVERY copy at once (60-94 "npc_native ... off tick"
+-- per trip, 573 in all): ~90 NPCs handed to the 50 ms Lua writer with its legacy clips (807 "Animation-queue
+-- overflow" in kcd.log), held still 1.5 s, then bound again and blended back -- the "teleporting, appearing,
+-- disappearing" copies. The DLL was alive all along (no drop, no fault): the answer was late, not missing.
+-- A late bind answer (>3 s) also re-sent the bind, and every re-bind resets the DLL's writer state (rebind=1 lines).
+-- On: stale after 10 s (over the measured p99), a bind re-sent after 8 s. A real loss still fails closed: a broken
+-- pipe stops the heartbeat entirely, and the DLL's own drops still come back at once as a nack.
+-- WO-225: mp_w225_patience off = the original 3.0 s / 3.0 s.
+KCD2MP.npcNativePatience = true
+function KCD2MP_ApplyNativePatience()
+    if KCD2MP.npcNativePatience then
+        TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S = 10.0, 8.0
+    else
+        TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S = 3.0, 3.0
+    end
+end
+KCD2MP_ApplyNativePatience()
+function KCD2MP_SetNativePatience(arg)
+    local s = tostring(arg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "on" or s == "1" or s == "true" then KCD2MP.npcNativePatience = true
+    elseif s == "off" or s == "0" or s == "false" then KCD2MP.npcNativePatience = false
+    elseif s ~= "" and s ~= "%line" and s ~= "nil" then
+        mp_log("mp_w225_patience: expected on|off, got '" .. tostring(arg) .. "'")
+        return false
+    end
+    KCD2MP_ApplyNativePatience()
+    local n = KCD2MP._npcNative
+    mp_log(string.format("PR11-PATIENCE %s stale_s=%.1f resend_s=%.1f | stale_trips=%d late_beats=%d max_gap_s=%.1f",
+        KCD2MP.npcNativePatience and "on" or "off", TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S,
+        n.staleTrips or 0, n.lateBeats or 0, n.maxGap or 0))
+    return true
+end
+
 function KCD2MP_NpcNativeHealthy()
     local n = KCD2MP._npcNative
     -- WO-214 B (one_bind): the agent's heartbeat reaches this file through the game's console, which a busy joiner runs seconds behind --
     -- three seconds without one unbound every puppet ("off tick", 184 in the field) and this file wrote them all itself; ten now
     local staleS = (KCD2MP_W214On and KCD2MP_W214On("one_bind")) and 10.0 or TUNE.NPC_NATIVE_STALE_S
-    return KCD2MP.npcNativeWrite and n.armed and n.on and n.aliveAt ~= nil
-        and (os.clock() - n.aliveAt) < staleS
+    local age = n.aliveAt and (os.clock() - n.aliveAt) or nil
+    local healthy = KCD2MP.npcNativeWrite and n.armed and n.on and age ~= nil
+        and age < staleS
+    -- PR11 patience: say when the heartbeat's age (and nothing else) takes the writer away -- it used to be silent
+    if n.wasHealthy and not healthy and age and age >= staleS then
+        n.staleTrips = (n.staleTrips or 0) + 1
+        mp_log(string.format("PR11-PATIENCE native=stale heartbeat_age_s=%.1f limit_s=%.1f bound=%d trips=%d -- every copy goes back to the Lua writer",
+            age, staleS, n.bound or 0, n.staleTrips))
+    end
+    n.wasHealthy = healthy and true or false
+    return healthy
 end
 
 -- The agent's heartbeat (GameBridge.NativeHeartbeatAsync), once a second while
@@ -2939,6 +2984,17 @@ end
 function KCD2MP_NpcNativeAlive(armed, on, bound, writing)
     local n = KCD2MP._npcNative
     local was = KCD2MP_NpcNativeHealthy()
+    -- PR11 patience: the gap since the last beat (should be ~1 s); one over 3 s is a trip the old limit would have made
+    if n.aliveAt then
+        local gap = os.clock() - n.aliveAt
+        if gap > (n.maxGap or 0) then n.maxGap = gap end
+        if gap > 3.0 then
+            n.lateBeats = (n.lateBeats or 0) + 1
+            mp_log(string.format("PR11-PATIENCE heartbeat late gap_s=%.1f limit_s=%.1f late=%d trips=%d max_gap_s=%.1f%s",
+                gap, TUNE.NPC_NATIVE_STALE_S, n.lateBeats, n.staleTrips or 0, n.maxGap,
+                gap < TUNE.NPC_NATIVE_STALE_S and " -- copies kept bound (the old 3 s limit would have unbound them all)" or ""))
+        end
+    end
     n.aliveAt = os.clock()
     n.armed = (tonumber(armed) or 0) == 1
     n.on = (tonumber(on) or 0) == 1
@@ -3057,6 +3113,7 @@ end
 -- rendered speed, riding, the corpse freeze, labels). A riding, mounted or
 -- frozen ghost is never bound; a one-shot holds the writer for its window.
 TUNE.GHOST_NATIVE_DELAY_MS = 100   -- ~3.5 samples of the ~30 Hz player stream; the ring holds 8
+
 function KCD2MP_GhostNativeSync(id, ghost, want)
     local st = ghost and ghost.istate
     if not st then return end
@@ -3183,12 +3240,33 @@ function KCD2MP_Wo121GaitNative(isAvatar)
 end
 
 -- Stop the Lua loop's clip once, so the engine's Mannequin shows through.
+-- PR11 11 (2026-11-15): StopAnimation(0, 0) empties the skeleton's layer 0 -- the engine's own Mannequin clip with it. A body bound
+-- with no clip of ours (its first bind, a re-bind) lost the animation its scope still runs: the bind pose (a T-pose) until the engine's
+-- next fragment. Now the layer is stopped only when this file itself started a clip on it (st.animTag / st.animLoopName);
+-- WO-225: mp_w225_park off = as 0.63.9.
+KCD2MP.pr11ParkStopAlways = false
 function KCD2MP_Wo121Park(ent, st, who)
     st.w121Parked = true
+    -- PR11 41 (21.11 14:44, 0.65.2): a new puppet is seeded animTag = "idle" without any clip -- every park stopped layer 0 (19 of 19,
+    -- "stop=true"): a seated copy's own SittingIdle lost its clip (the T-pose, 16 s). Only a clip this file really started counts.
+    local ours = st.luaClip == true or st.animLoopName ~= nil
     st.animLoopName = nil
-    local ok = pcall(function() ent:StopAnimation(0, 0) end)
+    st.luaClip = nil
+    local ok = "skipped"
+    if ours or KCD2MP.pr11ParkStopAlways then
+        ok = tostring(pcall(function() ent:StopAnimation(0, 0) end))
+    end
     KCD2MP.w121.parked = KCD2MP.w121.parked + 1
-    mp_log(string.format("WO121-GAIT body=%s lua_clip=parked stop=%s -- the engine's own gait/stance drives it", tostring(who), tostring(ok)))
+    -- WO-225 (the proof's "seat clip stopped by our park"): the body's own animation state when it was parked
+    local state = "?"
+    pcall(function() if ent.actor and ent.actor.GetCurrentAnimationState then state = tostring(ent.actor:GetCurrentAnimationState()) end end)
+    if ok ~= "skipped" and KCD2MP_Pr11SeatState and KCD2MP_Pr11SeatState(state) then KCD2MP.w121.seatStops = (KCD2MP.w121.seatStops or 0) + 1 end
+    mp_log(string.format("WO121-GAIT body=%s lua_clip=parked stop=%s state=%s -- the engine's own gait/stance drives it", tostring(who), ok, state))
+end
+function KCD2MP_SetParkStopAlways(arg)
+    local s = tostring(arg or ""):lower()
+    if s == "on" or s == "1" then KCD2MP.pr11ParkStopAlways = true elseif s == "off" or s == "0" then KCD2MP.pr11ParkStopAlways = false end
+    mp_log("PR11-PARK stop_always=" .. (KCD2MP.pr11ParkStopAlways and "on (as 0.63.9)" or "off (only a clip this file started is stopped)"))
 end
 
 function KCD2MP_NpcNativeCfgEmit()
@@ -3269,6 +3347,21 @@ end
 KCD2MP.npcDetach = true
 KCD2MP._npcDetachStats = { issued = 0, skipped = 0, changed = 0, unchanged = 0 }
 
+KCD2MP.pr11KeepSeat = true
+KCD2MP.pr11NoClipBeforeBind = true   -- PR11 41b
+function KCD2MP_Pr11SeatState(s)
+    s = tostring(s or "")
+    -- WO-225: the seated table loops too (EatingMash and its waiting loop, a tavern guest's calls: 13 copies eating at a table were
+    -- stood up by the reset in the first proof run with only the sit / lie words)
+    return s:find("Sitting", 1, true) ~= nil or s:find("Lying", 1, true) ~= nil or s:find("Snooze", 1, true) ~= nil
+        or s:find("Sleep", 1, true) ~= nil or s:find("SitDown", 1, true) ~= nil or s:find("LieDown", 1, true) ~= nil
+        or s:find("Eating", 1, true) ~= nil or s:find("Guest_", 1, true) ~= nil
+end
+function KCD2MP_SetPr11KeepSeat(arg)
+    local v = tostring(arg or ""):lower()
+    if v == "on" or v == "1" then KCD2MP.pr11KeepSeat = true elseif v == "off" or v == "0" then KCD2MP.pr11KeepSeat = false end
+    mp_log("PR11-41 keep_seat=" .. (KCD2MP.pr11KeepSeat and "on" or "off"))
+end
 function KCD2MP_NpcDetach(name, p, why)
     if not KCD2MP.npcDetach or not p then return end
     local e = nil
@@ -3319,6 +3412,16 @@ function KCD2MP_NpcDetach(name, p, why)
     p.detachPending = nil
     local before = "?"
     pcall(function() if e.actor and e.actor.GetCurrentAnimationState then before = tostring(e.actor:GetCurrentAnimationState()) end end)
+    -- PR11 41 (21.11 14:30, 0.65.2): ttkc_woman_10 sat on the joiner as on the host; the puppet start's reset stood her up
+    -- ("SittingIdle->MotionIdle") and left her body on the bench -- the T-pose. A copy seated / lying keeps its seat (its own engine's
+    -- loop plays; a loop installed for it plays nothing). WO-225: mp_w225_keep_seat off = as before.
+    if KCD2MP.pr11KeepSeat and KCD2MP_Pr11SeatState(before) then
+        st.skipped = st.skipped + 1
+        st.pr11Seat = (st.pr11Seat or 0) + 1
+        mp_log(string.format("MP-DETACH npc=%s stance=skipped unstance=skipped result=skipped-seated(%s) changed=0 why=%s (PR11 41) [n=%d]",
+            tostring(name), before, tostring(why), st.pr11Seat))
+        return
+    end
     local ok1, err1 = pcall(System.ExecuteCommand, "wh_ai_NPCStateResetElement " .. tostring(name) .. " Stance")
     local ok2, err2 = pcall(System.ExecuteCommand, "wh_ai_NPCStateResetElement " .. tostring(name) .. " Unstance")
     st.issued = st.issued + 1
@@ -4344,6 +4447,8 @@ local function mp_wo102_pause(name, p, why)
     -- WO-137 Phase 4: the copy the local player is talking to runs its own brain
     -- for the conversation (KCD2MP_W137TalkResume); paused again at its end.
     if KCD2MP.w137 and KCD2MP.w137.talking[name] then return end
+    -- PR11 30: nor a copy in a local duel with this player (its own brain fights him here; KCD2MP_Pr11Duel)
+    if KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] then return end
     -- WO-201 B8: nor a scoped twin a conversation of this player still wants (a pending request, WO-170's scene hold, 2 s after its end)
     if KCD2MP_W201TwinWanted and KCD2MP_W201TwinWanted(name, why) then return end
     -- WO-151 3.4: nor a copy the scene guard resumed for a scene's end positioning (until the release).
@@ -4407,6 +4512,120 @@ local function mp_wo102_resume(name, why)
     if KCD2MP_W190CopyLook then pcall(KCD2MP_W190CopyLook, name, true, "resume") end   -- WO-190 A3: its own look again
     mp_auth_log(name, "resume", "?", why, os.clock() - at)
     mp_pause_log(name, "resume", exec, why, "?", os.clock() - at)
+end
+
+-- PR11 30 (joiner): the local duel. A copy whose host NPC fights only this player runs its OWN brain here for the fight -- its moves,
+-- swings, blocks and reactions are this game's own, against this player, with no stream lag (the DLL stops writing its position and
+-- installing the host's animations while the duel lasts; its health and death still come from the host). The DLL asks (op 140 kinds
+-- 2 / 3) through the agent; the end pauses the brain again and the stream takes the body back.
+KCD2MP._pr11Duel = KCD2MP._pr11Duel or {}
+KCD2MP._pr11DuelStats = KCD2MP._pr11DuelStats or { starts = 0, ends = 0 }
+
+-- PR11 37: does this player hold a weapon (anything in a hand but a light)? Told to the agent on a change; the DLL gives a duel copy's
+-- brain the game's combat_forceArmed while he does (fists against bare hands stay the vanilla fistfight).
+KCD2MP._pr11Armed = nil
+KCD2MP._pr11ArmedAt = 0
+function KCD2MP_Pr11ArmedTick()
+    if not (player and player.human) then return end
+    local now = os.clock()
+    if now - (KCD2MP._pr11ArmedAt or 0) < 0.25 then return end
+    KCD2MP._pr11ArmedAt = now
+    local w = KCD2MP.w136
+    if not (w and w.handClass) then return end
+    local armed, held = false, "-"
+    for _, h in ipairs({ 0, 1 }) do
+        local c = w.handClass(player, h)
+        local light = c and ((w.TORCHES and w.TORCHES[c]) or (KCD2MP.w144 and KCD2MP.w144.LIGHTS and KCD2MP.w144.LIGHTS[c]))
+        if c and not light then armed = true; held = string.sub(c, 1, 8) end
+    end
+    if armed ~= KCD2MP._pr11Armed then
+        KCD2MP._pr11Armed = armed
+        mp_log(string.format("PR11-37 this player %s (%s)", armed and "holds a weapon" or "holds no weapon", held))
+        KCD2MP_EmitEvent("pr11_armed", armed and "1" or "0")
+    end
+end
+
+-- PR11 32 (host): an NPC of this world a partner's local duel drives -- ONE brain, his copy's: here the agent binds it to the native
+-- writer (his copy's place, 30 times a second) and the DLL gives it his copy's guard and moves (wo208.cpp PR11 32); its own brain is never
+-- paused (target, weapon, senses stay), only its combat automation is off. This table is the log's only (30f's nudge is gone).
+KCD2MP._pr11HostDuel = KCD2MP._pr11HostDuel or {}
+function KCD2MP_Pr11HostDuel(name, on, x, y, z)
+    name = tostring(name)
+    if not string.find(name, "^[%w_]+$") then return false end
+    on = tonumber(on) == 1
+    local e = nil
+    pcall(function() e = System.GetEntityByName(name) end)
+    if on then
+        if KCD2MP._pr11HostDuel[name] then return true end
+        if not e then mp_log("PR11-30 host duel npc=" .. name .. ": no such entity here"); return false end
+        local hexid = string.match(tostring(e.id), "(%x+)%s*$")
+        if not hexid then return false end
+        local wuid = "0"
+        pcall(function() if e.soul and e.soul.GetId then wuid = string.match(tostring(e.soul:GetId()), "(%x+)%s*$") or "0" end end)
+        -- PR11 32: the host's brain stays ON (30f's lesson: paused, it lost its target and weapon); its automation is off in the DLL and
+        -- it shows the partner copy's moves -- one fight, the same on both screens
+        KCD2MP._pr11HostDuel[name] = os.clock()
+        mp_log(string.format("PR11-32 host duel start npc=%s -- the partner's copy's brain fights; this NPC shows its moves, guard and place", name))
+    else
+        local at = KCD2MP._pr11HostDuel[name]
+        if not at then return true end
+        KCD2MP._pr11HostDuel[name] = nil
+        mp_log(string.format("PR11-32 host duel end npc=%s after %.1f s -- its own brain again", name, os.clock() - at))
+    end
+    return true
+end
+-- PR11 30f: the partner's duel copy is at x,y,z -- this host NPC (brain on) is put there when it has drifted over 2.5 m from it (at most once
+-- in 2 s; never while it is dead or carried), so both screens show the fight in one place
+KCD2MP._pr11NudgeAt = KCD2MP._pr11NudgeAt or {}
+KCD2MP._pr11Nudges = KCD2MP._pr11Nudges or 0
+function KCD2MP_Pr11HostNudge(name, x, y, z)
+    name = tostring(name)
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if not (x and y and z) or not KCD2MP._pr11HostDuel[name] then return false end
+    local now = os.clock()
+    if now - (KCD2MP._pr11NudgeAt[name] or -1e9) < 2.0 then return false end
+    local e = nil
+    pcall(function() e = System.GetEntityByName(name) end)
+    if not e then return false end
+    local dead = false
+    pcall(function() dead = (e.IsDead and e:IsDead()) or (e.soul and e.soul.IsDead and e.soul:IsDead()) or false end)
+    if dead then return false end
+    local p = nil
+    pcall(function() p = e:GetWorldPos() end)
+    if not p then return false end
+    local dx, dy = (p.x or 0) - x, (p.y or 0) - y
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d < 2.5 or d > 30 or math.abs((p.z or z) - z) > 3 then return false end
+    KCD2MP._pr11NudgeAt[name] = now
+    KCD2MP._pr11Nudges = KCD2MP._pr11Nudges + 1
+    pcall(function() e:SetWorldPos({ x = x, y = y, z = z }) end)
+    if KCD2MP._pr11Nudges <= 40 or KCD2MP._pr11Nudges % 50 == 0 then
+        mp_log(string.format("PR11-30 host nudge npc=%s %.1f m from the partner's copy -> put there [n=%d]", name, d, KCD2MP._pr11Nudges))
+    end
+    return true
+end
+function KCD2MP_Pr11Duel(name, on, why)
+    name = tostring(name)
+    if not string.find(name, "^[%w_]+$") then return false end
+    on = tonumber(on) == 1
+    if on then
+        if KCD2MP._pr11Duel[name] then return true end
+        KCD2MP._pr11Duel[name] = os.clock()
+        KCD2MP._pr11DuelStats.starts = KCD2MP._pr11DuelStats.starts + 1
+        if KCD2MP._npcPaused[name] then mp_wo102_resume(name, "pr11-duel")
+        else pcall(System.ExecuteCommand, "wh_ai_ResumeNPC " .. name) end
+        mp_log(string.format("PR11-30 duel start npc=%s -- its own brain fights this player here (%s) [n=%d]", name, tostring(why), KCD2MP._pr11DuelStats.starts))
+    else
+        local at = KCD2MP._pr11Duel[name]
+        if not at then return true end
+        KCD2MP._pr11Duel[name] = nil
+        KCD2MP._pr11DuelStats.ends = KCD2MP._pr11DuelStats.ends + 1
+        local p = KCD2MP.npcPuppets and KCD2MP.npcPuppets[name]
+        if p then mp_wo102_pause(name, p, "pr11-duel-end") else pcall(System.ExecuteCommand, "wh_ai_PauseNPC " .. name) end
+        mp_log(string.format("PR11-30 duel end npc=%s after %.1f s (%s) -- paused again, the stream takes it back [n=%d]", name, os.clock() - at,
+            tostring(why), KCD2MP._pr11DuelStats.ends))
+    end
+    return true
 end
 
 -- WO-108 s3.5: the release used when WRITES STOP (silence). The pause is held
@@ -10055,10 +10274,33 @@ function KCD2MP_NpcPuppetTick(arg, gen)
                 W214.pendingWeapon[name] = nil
                 pcall(KCD2MP_W167Weapon, name, pc, "hands214")
             end
+            -- PR11 31 (joiner, 17.11 15:30: the duel's resumed brain swapped the host NPC's weapon WO-167 had put in the copy's hand for
+            -- its own -- "Changing weapon for SpawnedEnemy_001", long_sword_common): in a local duel the host NPC's weapon is checked once
+            -- a second and put back in the hand when neither hand holds it
+            -- PR11 31b (19.11 14:37): OFF -- handClass reads nil/nil on a brained copy, so this re-drew every ~4 s, the brain swapped back
+            -- (20x WeaponChanged in one duel) and never attacked; the 17.11 duel without it had Attack 4, HitTarget 3, PerfectBlock 2
+            if false and KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] and e.human and now - (p.pr11WeapAt or 0) >= 1.0 then
+                p.pr11WeapAt = now
+                local ws = KCD2MP.w167 and KCD2MP.w167.combat and KCD2MP.w167.combat.weap[name]
+                local want = ws and ws.cls
+                if want and want ~= "?" and want ~= "-" then
+                    local h0, h1 = KCD2MP.w136.handClass(e, 0), KCD2MP.w136.handClass(e, 1)
+                    if h0 ~= want and h1 ~= want then
+                        ws.drawn = false
+                        local ok = KCD2MP_W167Weapon(name, want, "pr11-duel")
+                        p.pr11WeapFixes = (p.pr11WeapFixes or 0) + 1
+                        if p.pr11WeapFixes <= 10 or p.pr11WeapFixes % 20 == 0 then
+                            mp_log(string.format("PR11-31 duel weapon npc=%s held %s/%s, not the host's %s -> drawn again ok=%s [n=%d]", name,
+                                tostring(h0), tostring(h1), string.sub(want, 1, 8), tostring(ok), p.pr11WeapFixes))
+                        end
+                    end
+                end
+            end
             -- WO-40 Phase 6: the authority's weapon state, applied on the
             -- transition (the same DrawWeapon/HolsterWeapon calls the ghost
             -- path live-verified in WO-39).
-            if (p.drawn or false) ~= (p.appliedDrawn or false) and not (KCD2MP_W167WeaponHeld and KCD2MP_W167WeaponHeld(name, now)) then
+            if (p.drawn or false) ~= (p.appliedDrawn or false) and not (KCD2MP_W167WeaponHeld and KCD2MP_W167WeaponHeld(name, now))
+                and not (KCD2MP._pr11Duel and KCD2MP._pr11Duel[name]) then   -- PR11 31: in a duel its own brain draws and sheathes
                 p.appliedDrawn = p.drawn or false
                 if e.human then
                     if p.drawn then mp_npc_draw(name, e)
@@ -10558,6 +10800,14 @@ function KCD2MP_NpcPuppetTick(arg, gen)
             -- WO-121: a native-written copy gets the engine's own gait
             -- (SetPseudoSpeed every frame from its rendered speed); the clip
             -- below would sit on top of it. Horses stay on their clips.
+            -- PR11 41b (21.11 15:12): the first tick after the puppet start (the native bind asked, its answer not back yet) started a
+            -- clip of ours ("NPC-SYNC anim ttkc_woman_10 -> sprint", 0.75 s before "native=bound"), and the park then stopped layer 0 --
+            -- the engine's own seat / bed clip with it (20 of 20 "stop=true"). While the bind is asked, no clip of ours is started.
+            if KCD2MP.pr11NoClipBeforeBind and p.nativeSent and not p.nativeOwned and not p.luaClip and tostring(e.class or "") ~= "Horse"
+               and KCD2MP_Wo121GaitNative(false) then
+                KCD2MP.pr11ClipHeld = (KCD2MP.pr11ClipHeld or 0) + 1
+                return
+            end
             if p.nativeOwned and tostring(e.class or "") ~= "Horse" and KCD2MP_Wo121GaitNative(false) then
                 if not p.w121Parked then KCD2MP_Wo121Park(e, p, name) end
                 return
@@ -10580,9 +10830,25 @@ function KCD2MP_NpcPuppetTick(arg, gen)
                 tag, anim = p.animTag, p.animClip or anim
                 W214.animHeld = (W214.animHeld or 0) + 1
             end
+            -- WO-225 (PR11 41b's rule, widened): a copy its own engine has in a seat or bed state gets no clip of ours on that layer -- a
+            -- clip of ours there is what the park later stopped, the engine's seat clip with it (97 seat clips stopped in the first proof
+            -- run, every one under a clip of ours started on the seated body). Looked at twice a second per copy.
+            if KCD2MP.pr11NoClipBeforeBind and tostring(e.class or "") ~= "Horse" then
+                if (now - (p.w225SeatAt or -1e9)) > 0.5 then
+                    p.w225SeatAt = now
+                    local st = nil
+                    pcall(function() if e.actor and e.actor.GetCurrentAnimationState then st = tostring(e.actor:GetCurrentAnimationState()) end end)
+                    p.w225Seated = st ~= nil and KCD2MP_Pr11SeatState(st)
+                end
+                if p.w225Seated then
+                    KCD2MP.w225SeatClipHeld = (KCD2MP.w225SeatClipHeld or 0) + 1
+                    return
+                end
+            end
             if p.animTag ~= tag or (now - (p.animRefreshAt or 0)) > 1.0 then
                 p.animRefreshAt = now
                 pcall(function() e:StartAnimation(0, anim, 0, 0.15, 1.0, true) end)
+                p.luaClip = true   -- PR11 41: a clip of ours is on layer 0
                 p.animClip = anim   -- WO-214 C.3: the clip of the held tag
                 if p.animTag ~= tag then
                     p.animTag, p.animTagAt = tag, now
@@ -13686,6 +13952,7 @@ function KCD2MP_InterpTick(arg, gen)
             end
             pcall(KCD2MP_W136RideTick)    -- WO-136 Phase 3: the rider owns the horse
             pcall(KCD2MP_W136TorchTick)   -- WO-136 Phase 5: the torch in hand
+            pcall(KCD2MP_Pr11ArmedTick)   -- PR11 37: a weapon in hand (a duel NPC fights armed)
             pcall(KCD2MP_W148Tick)        -- WO-148: this player's own carry (a body, a sack)
         end
     end
@@ -25457,7 +25724,9 @@ function KCD2MP_W167StandInSpawned(name, e)
 end
 
 -- C2: the host's NPC holds `cls` (an item class; "?" = a weapon whose class is not known here; "-" = nothing in its hand).
-function KCD2MP_W167Weapon(name, cls, why)
+-- WO-224: `left` = the host NPC's left-hand thing. PR11 33b: `force` = told again even when C2 believes it holds it already (a duel copy's own brain took it away: its resumed brain went
+-- for its fists, and the weapon came back only with the next engage, 12 s later)
+function KCD2MP_W167Weapon(name, cls, why, left, force)
     local W = KCD2MP.w167
     if not W.copyWeapons or W.faults.off["copy-weapons"] then return false end   -- a fault keeps it off for the session
     name, cls = tostring(name or ""), tostring(cls or "?")
@@ -25473,14 +25742,17 @@ function KCD2MP_W167Weapon(name, cls, why)
         return false
     end
     if W214 and W214.pendingWeapon then W214.pendingWeapon[name] = nil end
+    -- PR11 35: in a local duel only the duel's own (forced) draws reach the copy -- the host NPC's rows there are its replay of this copy
+    if not force and KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] then return true end
     if KCD2MP_W201InvBusy and KCD2MP_W201InvBusy(e) then   -- WO-201 B5: a screen is open on this copy's inventory
-        return KCD2MP_W201InvDefer("w167-weapon", name, "the host NPC's weapon", function() KCD2MP_W167Weapon(name, cls, why) end)
+        return KCD2MP_W201InvDefer("w167-weapon", name, "the host NPC's weapon", function() KCD2MP_W167Weapon(name, cls, why, left, force) end)
     end
     local C = W.combat
     local st = C.weap[name] or {}
     -- a new body under this name (re-spawned, re-streamed) or a new puppet record: what the old one held means nothing for it
     if (st.eid ~= nil and st.eid ~= e.id) or (st.p ~= nil and st.p ~= p) then st = {} end
     st.eid, st.p = e.id, p
+    if force then st.drawn = nil end   -- PR11 33b
     C.weap[name] = st
     local now = os.clock()
     st.at = now   -- the hand is C2's now: the stream's drawn flag and the old re-assert leave this copy alone for a while
@@ -25512,6 +25784,19 @@ function KCD2MP_W167Weapon(name, cls, why)
     local want = (cls ~= "?") and cls or st.cls
     if want and KCD2MP.w144.LIGHTS[want] and W190 and W190.on.copy_weapon_hold then want = nil end
     if st.drawn == true and (cls == "?" or st.cls == cls) then return true end   -- held already: never asserted again
+    -- WO-224 A: the host's NPC CHANGED its weapon in the fight (the game's own: a second weapon drawn). The copy still holds the
+    -- first one. The new one is drawn over it, at once (not animated: the host's NPC holds it already), and the old one STAYS in
+    -- the hand until the new one is there -- a weapon the copy did not own is created first and is in no hand for up to 3.6 s
+    -- (measured twice: its model loads), and a copy with its old weapon put away first fought those seconds bare-handed: no
+    -- clinch row, a 0.8 m reach. The copy's combat weapon class is the DLL's to keep right (wo224.cpp: the engine's own refresh
+    -- whenever its hands and its combat model differ); the check below puts the old weapon away once the new one is held.
+    local swapped, oldCls = false, nil
+    if W224 and KCD2MP_W224On("w224_clinch") and st.drawn == true and st.cls and want and want ~= "?" and st.cls ~= want then
+        swapped, oldCls = true, st.cls
+        W224.weaponSwaps = (W224.weaponSwaps or 0) + 1
+        mp_log(string.format("W224-WEAPON npc=%s the host's NPC changed its weapon %s -> %s: the new one is drawn over the old, which stays in the hand until it is there (why=%s, #%d)",
+            name, string.sub(st.cls, 1, 8), string.sub(want, 1, 8), tostring(why), W224.weaponSwaps))
+    end
     local item, owned = nil, "unknown"
     if want and want ~= "?" and want ~= "-" and e.inventory and type(e.inventory.FindItem) == "function" then
         pcall(function() item = e.inventory:FindItem(want) end)
@@ -25524,7 +25809,11 @@ function KCD2MP_W167Weapon(name, cls, why)
     end
     local how = "own"
     if item and e.human and type(e.human.DrawFromInventory) == "function" then
-        if KCD2MP.w167.try("c2-draw", "copy-weapons", function() e.human:DrawFromInventory(item, 0, true) end) then how = "this-class" end
+        -- WO-224 A: a weapon CHANGED in the fight is in the copy's hand at once (the draw's third argument is "animate"): the host's
+        -- NPC holds it already when its hand's word comes, and for the length of a holster and a draw (2-4 s, measured) the copy read
+        -- unarmed while the host's NPC fought armed -- every grab of that time was refused on the joiner's screen
+        local animate = not swapped
+        if KCD2MP.w167.try("c2-draw", "copy-weapons", function() e.human:DrawFromInventory(item, 0, animate) end) then how = swapped and "this-class-at-once" or "this-class" end
     end
     if how == "own" then mp_npc_draw(name, e) end
     st.drawn = true
@@ -25533,6 +25822,55 @@ function KCD2MP_W167Weapon(name, cls, why)
     C.stats.drawn = C.stats.drawn + 1
     mp_log(string.format("WO167-WEAPON npc=%s hand=%s owned=%s drawn=%s why=%s -- the host's NPC holds a weapon: this copy holds it too, once",
         name, (want and want ~= "?") and string.sub(want, 1, 8) or "?", owned, how, tostring(why)))
+    -- WO-224 A: the draw is checked, not believed. A copy that stood up from a meal or from work into the fight still had that thing
+    -- in its hand (the host's NPC had put it down): the weapon's draw "succeeded" and the copy's combat actor read bare hands -- its
+    -- reach 0.8 m, and no clinch row, so the host's grabs with that bandit did not show (a7: 36 starts refused, weapon class 12
+    -- against the host NPC's 5). 0.9 s after the draw: whatever is in the copy's hands that the host's NPC does not hold (its weapon,
+    -- its left hand's thing) goes back into the inventory (never dropped), and when the weapon is not in a hand it is drawn again and
+    -- looked at again, up to six times (a weapon the copy did not own is created first and is in no hand for up to 3.6 s).
+    if W224 and (KCD2MP_W224On("w224_clinch") or KCD2MP_W224On("w224_clinch_log")) and want and want ~= "?" and type(Script) == "table" and type(Script.SetTimer) == "function" then
+        local hostLeft = (left ~= nil and tostring(left) ~= "-" and tostring(left) ~= "") and tostring(left) or nil
+        local round = 0
+        local check
+        check = function()
+            round = round + 1
+            local e2, st2 = nil, KCD2MP.w167.combat.weap[name]
+            pcall(function() e2 = System.GetEntityByName(name) end)
+            if not (e2 and e2.human and st2 and st2.drawn == true and st2.cls == want) then return end
+            local h0, h1 = KCD2MP.w136.handClass(e2, 0), KCD2MP.w136.handClass(e2, 1)
+            local held = (h0 == want) or (h1 == want)
+            local put = 0
+            if KCD2MP_W224On("w224_clinch") and type(e2.human.HolsterToInventory) == "function" then
+                for h, c in pairs({ [0] = h0, [1] = h1 }) do
+                    -- (the weapon it held before a change stays until the new one is in a hand)
+                    if c and c ~= want and c ~= hostLeft and (held or c ~= oldCls) then
+                        pcall(function() e2.human:HolsterToInventory(h, false) end)
+                        put = put + 1
+                    end
+                end
+                if not held and e2.inventory and type(e2.inventory.FindItem) == "function" and type(e2.human.DrawFromInventory) == "function" then
+                    local it = nil
+                    pcall(function() it = e2.inventory:FindItem(want) end)
+                    if it then pcall(function() e2.human:DrawFromInventory(it, 0, false) end) end   -- at once: it should be held already
+                end
+            end
+            W224.weaponChecks = (W224.weaponChecks or 0) + 1
+            if (not held) or put > 0 then W224.weaponFixes = (W224.weaponFixes or 0) + 1 end
+            -- the engine's combat reads a body's weapon class from its combat model, not from its hands: the DLL asks the engine's own
+            -- refresh when the two differ (wo224.cpp, op 227)
+            if KCD2MP_W224On("w224_clinch") then KCD2MP_EmitEvent("w224_weapon", name) end
+            if W224.weaponChecks <= 40 or (not held) or put > 0 or round > 1 then
+                mp_log(string.format("W224-WEAPON npc=%s 0.9 s after the draw of %s (look %d): hand0=%s hand1=%s (the host's left hand: %s) -> %s (checks %d, fixed %d)", name,
+                    string.sub(want, 1, 8), round, h0 and string.sub(tostring(h0), 1, 8) or "-", h1 and string.sub(tostring(h1), 1, 8) or "-",
+                    hostLeft and string.sub(hostLeft, 1, 8) or "-",
+                    held and (put > 0 and (put .. " other thing(s) put away") or "held") or ("NOT in a hand: " .. put .. " thing(s) put away, drawn again"),
+                    W224.weaponChecks, W224.weaponFixes or 0))
+            end
+            -- not held, or something was put away: looked at again (a created weapon's model loads for up to 3.6 s)
+            if ((not held) or put > 0) and round < 6 and KCD2MP_W224On("w224_clinch") then Script.SetTimer(900, check) end
+        end
+        Script.SetTimer(900, check)
+    end
     if why == "hands214" then mp_log(string.format("WO214-DRAW npc=%s played how=%s hand=%s", name, how, (want and want ~= "?") and string.sub(want, 1, 8) or "?")) end
     return true
 end
@@ -29306,8 +29644,11 @@ do
         if rows[selAt] and not rows[selAt].head then
             pcall(System.DrawText, math.floor(W * PANEL_MARK_X), math.floor(H * (PANEL_ROW0 + k * PANEL_STEP - 0.0085)), "<<", 1.6)
         end
+        -- WO-224 C: the build's own line (official or not) is never hidden -- under the frame, in every page of the menu and the window
+        pcall(System.DrawText, math.floor(W * PANEL_HELP_X), math.floor(H * PANEL_HELP_Y),
+            KCD2MP_W224OfficialText and KCD2MP_W224OfficialText() or "Unofficial build -- not made by Kingdom Come: Together", 1.4)
         if v.help and #v.help > 0 then
-            local y = H * PANEL_HELP_Y
+            local y = H * (PANEL_HELP_Y + 0.022)
             local lines = M.wrap and M.wrap(table.concat(v.help, " "), 70) or { table.concat(v.help, " ") }
             for _, ln in ipairs(lines) do pcall(System.DrawText, math.floor(W * PANEL_HELP_X), math.floor(y), ln, 1.4); y = y + H * 0.018 end
         end
@@ -29364,6 +29705,9 @@ do
         if KCD2MP_MenuPanel(M.panelView(key)) then return end   -- fixed-soul build: on the parchment panel
         System.DrawText(x, y, "Kingdom Come: Together -- mod menu (" .. key .. " to close)", L.title)
         y = y + L.line + 6
+        -- WO-224 C: every build says whether it is the project's own (the agent's offline check of the build's signature). Never hidden.
+        System.DrawText(x, y, KCD2MP_W224OfficialText and KCD2MP_W224OfficialText() or "Unofficial build -- not made by Kingdom Come: Together", L.small)
+        y = y + L.line
         if M.clean then
             System.DrawText(x, y, "Clean screen is ON: the mod shows nothing else.", L.row)
             y = y + L.line
@@ -30225,6 +30569,9 @@ local ok, err = pcall(function()
     -- WO-118 build marker: every new default on one line. The DLL logs its own
     -- WO118-NATIVE line (armed, or DISARMED with the anchor that failed) in
     -- kcdmp-native.log. Missing = stale pak (memory/kcd2mp-lua-deploy-gotcha.md).
+    mp_log("PR11-PARK build marker: a bound body's layer is stopped only under a clip of the mod (mp_w225_park on|off)")
+    mp_log(string.format("PR11-PATIENCE build marker: patience=%s native_stale_s=%.1f native_resend_s=%.1f (mp_w225_patience on|off)",
+        KCD2MP.npcNativePatience and "on" or "off", TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S))
     mp_log(string.format("WO118-BUILD npc_native_write=%s npc_detach=%s native_stale_s=%.1f native_retry_s=%.0f"
         .. " -- per-frame native write at the frame hook (ground collider kept), MP-NPCPULL + MP-NPCBIND in kcdmp-native.log,"
         .. " mp_npc_trace <name> [s]; mp_puppet_rate is legacy-only (mp_preset_legacy = native off, detach off)",
@@ -32030,7 +32377,15 @@ System.AddCCommand("mp_w195_status", 'KCD2MP_W195Status()', "WO-195: the dead-co
 
 -- 1: a copy the host's death left upright (the mod's ApplyDeath kills the soul with no death reaction: it stays frozen in the dead
 -- action's first pose) is laid down by the game's own ragdoll. Only a body that reads dead; the agent asks after its 1 s check.
-function KCD2MP_W195Ragdoll(name)
+-- WO-224 D (mp_w224_death): the script's physics ragdoll is not thrown at a dead copy NEAR the local player. There the game's own
+-- ragdoll request (the DLL's finish asks the body's ragdoll manager) lays a body down at once unless the body is still held by what
+-- it was doing (a seat, a kneel, a post) -- and on such a held body the script's ragdoll does not take either, and about one time
+-- in ten the game closed 0.2 to 1.4 s later (every close of the staged massacre). The request stands; the agent's dead-lay sweep,
+-- six seconds or more after the death, passes `last` and may use the script's ragdoll (thrown that late it was never followed by a
+-- fault). The agent no longer calls this 2.5 s after a death at all while the switch is on; the rule here keeps any other early
+-- caller off a body near the player.
+KCD2MP_W224_NEAR_M = 120
+function KCD2MP_W195Ragdoll(name, last)
     local w = KCD2MP.w195
     if not w.deadRelease then return false end
     local e = nil
@@ -32040,6 +32395,21 @@ function KCD2MP_W195Ragdoll(name)
     if not (e and dead and e.RagDollize) then
         mp_log(string.format("WO195-RAGDOLL npc=%s refused (%s)", tostring(name), not e and "no body" or not dead and "it is not dead here" or "no RagDollize"))
         return false
+    end
+    if last ~= true and KCD2MP_W224On and KCD2MP_W224On("w224_death") and player then
+        local d = nil
+        pcall(function()
+            local a, p = e:GetWorldPos(), player:GetWorldPos()
+            d = math.sqrt((a.x - p.x) ^ 2 + (a.y - p.y) ^ 2 + (a.z - p.z) ^ 2)
+        end)
+        if d and d < KCD2MP_W224_NEAR_M then
+            w.stats.w224Held = (w.stats.w224Held or 0) + 1
+            if w.stats.w224Held <= 60 or w.stats.w224Held % 50 == 0 then
+                mp_log(string.format("WO195-RAGDOLL npc=%s refused: %.0f m from this player -- the game's own ragdoll request stands (asked again); the script's physics ragdoll only from the sweep, six seconds after the death on [n=%d]",
+                    tostring(name), d, w.stats.w224Held))
+            end
+            return false
+        end
     end
     if KCD2MP_W221RagdollRefused and KCD2MP_W221RagdollRefused(e, name, "WO195-RAGDOLL") then return false end
     local ok, err = pcall(function() e:RagDollize(0) end)
@@ -35132,16 +35502,57 @@ do
         end
     end
     -- the agent: live 1 = a session runs (every 5 s), 0 = it ended or the game quits; chosen = the launcher's setting
+    -- PR11 24 (host; 16.11 13:11-13:23): the joiner's copies froze mid-walk the farther they were from the HOST (frozen while moving:
+    -- 1.4 % at 20-40 m, 9 % at 40-60 m, 19 % at 60-90 m) -- on the host itself the NPCs past ~90 m stood still 82 % of their walking
+    -- samples: the engine stops updating the AI and the skeletons (root-motion walking) of what the host's camera does not see. While a
+    -- session runs with a partner on the host, both are forced on (ai_UpdateAllAlways: "over-rides the auto-disabling of invisible/distant
+    -- AI"; ca_ForceUpdateSkeletons: every skeleton updated, seen or not); the player's own values come back when the session ends.
+    -- WO-225: mp_w225_far_npcs on|off (default on).
+    W207.pr11Far = W207.pr11Far or { on = true, was = {} }
+    local KF = W207.pr11Far
+    local KF_CVARS = { "ai_UpdateAllAlways", "ca_ForceUpdateSkeletons" }
+    local function pr11_far_apply(why)
+        local want = A.live and KF.on and KCD2MP_W134HostActive ~= nil and KCD2MP_W134HostActive() == true
+        for _, cv in ipairs(KF_CVARS) do
+            local ok, v = pcall(System.GetCVar, cv)
+            local cur = ok and tonumber(v) or nil
+            if want then
+                if cur ~= nil and KF.was[cv] == nil then KF.was[cv] = cur end
+                if cur ~= nil and cur ~= 1 then
+                    pcall(System.SetCVar, cv, "1")
+                    mp_log(string.format("PR11-24 %s 1 while a partner plays on this host -- the NPCs far from the host's camera keep moving (was %s; %s)", cv, tostring(KF.was[cv]), tostring(why)))
+                elseif cur == nil then
+                    mp_log("PR11-24 " .. cv .. " unreadable -- left alone")
+                end
+            elseif KF.was[cv] ~= nil then
+                pcall(System.SetCVar, cv, tostring(KF.was[cv]))
+                mp_log(string.format("PR11-24 %s back to the player's own %s (%s)", cv, tostring(KF.was[cv]), tostring(why)))
+                KF.was[cv] = nil
+            end
+        end
+    end
     function KCD2MP_W207KeepAwake(live, chosen)
         A.live = tonumber(live) == 1
         if chosen ~= nil then A.chosen = tonumber(chosen) == 1 end
         A.pushAt = os.clock()
         w207_apply(A.live and "session" or "session over")
+        pcall(pr11_far_apply, A.live and "session" or "session over")   -- PR11 24
         return true
     end
     -- the mod's own clock: an agent gone without a word (killed) gives the player's value back after 20 s
     function KCD2MP_W207AwakeWatch()
         if A.was ~= nil and A.live and os.clock() - A.pushAt > 20 then A.live = false; w207_restore("no word from the agent for 20 s") end
+        if not A.live and next(KF.was) ~= nil then pcall(pr11_far_apply, "no session") end   -- PR11 24
+    end
+    function KCD2MP_Pr11FarNpcs(arg)
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" or v == nil then
+            mp_log("PR11-24 mp_w225_far_npcs is " .. (KF.on and "on" or "off") .. " (on|off)")
+            return v ~= "bad"
+        end
+        KF.on = v
+        pcall(pr11_far_apply, "mp_w225_far_npcs " .. (v and "on" or "off"))
+        return true
     end
     function KCD2MP_W207SetKeepAwake(arg)
         local v = KCD2MP_Wo122ParseBool(arg)
@@ -38349,6 +38760,205 @@ do
     end
 end
 
+-- ===== WO-224: grabs and combos in step (docs/WO-224-findings.md) =====
+-- Every switch ships on. The agent tells this file the states (KCD2MP_W224Cfg, with the bench's twins applied); a console switch here goes
+-- to the agent, which tells the DLL and this file back. mp_w224_status lists them and the DLL's numbers (the clinch starts, the engine's
+-- clinch test per kind of pair and why the local player's failed).
+--   A  mp_w224_clinch      a grab between a player and an enemy plays on both bodies on both screens: the engine's own clinch between
+--                          the joiner and the copy of the enemy that grabbed him (or that he grabbed), and between a partner's figure
+--                          and the body he grabbed; it ends on both screens when it ends on either.
+--   B  mp_w224_chains      an enemy's chain of swings plays on its copy as a chain.
+--   D  mp_w224_death       before the mod stops, lowers or gives back an action it queued itself, it asks whether the block is still
+--                          that action (a death may have freed it); one that is not is left alone and logged (W224-STALE).
+--   A.0 mp_w224_clinch_log the clinch instrument (read-only).
+--   C  mp_w224_official    the build's signature is checked (the agent, offline) and the mod menu says "Official build <version>" or
+--                          "Unofficial build -- not made by Kingdom Come: Together". Off = not checked = unofficial; never hidden.
+-- Log tags: W224-CFG, W224-TOGGLE, W224-STATUS; the DLL's W224-SSG (a clinch start), W224-CLINCH (the mod's own start and end).
+do
+    W224 = W224 or {}
+    W224.on = W224.on or {}
+    W224.NAMES = {
+        w224_clinch = "mp_w224_clinch", w224_chains = "mp_w224_chains", w224_death = "mp_w224_death", w224_clinch_log = "mp_w224_clinch_log",
+        w224_official = "mp_w224_official",
+    }
+    W224.HELP = {
+        w224_clinch = "A: (both) a grab plays on both bodies on both screens and ends on both when it ends on either",
+        w224_chains = "B: (both) an enemy's chain of swings plays on its copy as a chain, so the joiner's own game judges every blow",
+        w224_death = "D: (both) an action the mod queued is stopped or given back only while its block is still that action (after a death it may not be); else left alone and logged",
+        w224_clinch_log = "A.0: (both) every clinch start and the engine's clinch test, counted in the log (read-only)",
+        w224_official = "C: (both) the build's signature is checked and the mod menu says Official or Unofficial build; off = not checked = Unofficial",
+    }
+    -- C: is this build the project's own? The agent checks the signature beside its binaries, offline (OfficialBuild.cs), and says the
+    -- result here. Until it has, the menu says so; whenever the check is off or fails the build reads unofficial. The line is never
+    -- hidden, and no code here may make a build without the maintainer's signature read "Official" (AGENTS.md, rule 6).
+    W224.UNOFFICIAL = "Unofficial build -- not made by Kingdom Come: Together"
+    W224.officialText = W224.officialText or "Build not checked yet (the agent says which when it is connected)"
+    function KCD2MP_W224Official(ok, version, why)
+        local v = tostring(version or "")
+        local text = ((ok == 1 or ok == true) and string.match(v, "^[%w%.%-]+$")) and ("Official build " .. v) or W224.UNOFFICIAL
+        if text ~= W224.officialText then mp_log("W224-OFFICIAL " .. text .. " (" .. tostring(why or "?") .. ")") end
+        W224.officialText = text
+        return true
+    end
+    function KCD2MP_W224OfficialText() return W224.officialText or W224.UNOFFICIAL end
+    function KCD2MP_W224On(name)
+        local v = W224.on[tostring(name)]
+        if v == nil then return true end
+        return v
+    end
+    function KCD2MP_W224Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W224.NAMES[k] then W224.on[k] = (v == "on"); n = n + 1 end
+        end
+        if n > 0 and not W224.told then
+            W224.told = true
+            local parts = {}
+            for k in pairs(W224.NAMES) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W224On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("W224-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W224Set(name, arg)
+        local label = W224.NAMES[tostring(name)]
+        if not label then mp_log("W224-TOGGLE unknown switch '" .. tostring(name) .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log(label .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("W224-TOGGLE " .. label .. " is " .. (KCD2MP_W224On(name) and "on" or "off")); return true end
+        W224.on[tostring(name)] = v
+        mp_log("W224-TOGGLE " .. label .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w224_cfg", tostring(name) .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W224Status()
+        local parts = {}
+        for k, label in pairs(W224.NAMES) do parts[#parts + 1] = label .. "=" .. (KCD2MP_W224On(k) and "on" or "off") end
+        table.sort(parts)
+        mp_log("W224-STATUS " .. table.concat(parts, " ") .. " | " .. KCD2MP_W224OfficialText() .. " (the DLL's numbers follow in the agent's log: MP-W224-NATIVE, MP-W224-STATS)")
+        KCD2MP_EmitEvent("w224_status", "")
+        return true
+    end
+    System.AddCCommand("mp_w224_status", "KCD2MP_W224Status()", "WO-224: every WO-224 switch and the DLL's numbers")
+    for k, label in pairs(W224.NAMES) do
+        local fname = "KCD2MP_W224Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W224Set(k, arg) end
+        System.AddCCommand(label, fname .. "(%line)", "WO-224 " .. (W224.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-225: a contributor's fixes, copies that sit and sleep, the local duel (docs/WO-225-findings.md) =====
+-- Every switch ships on (the duel and the carry-out once their phase has built them). The agent tells this file the states
+-- (KCD2MP_W225Cfg, with the bench's twins applied); a console switch here goes to the agent, which tells the DLL and this file back.
+-- mp_w225_status lists them and the DLL's numbers. The items come from pull request #11 (its numbering: "PR11 <n>" in the code).
+-- Log tags: W225-CFG, W225-TOGGLE, W225-STATUS; the DLL's W225-CFG and the items' own PR11-<n> lines.
+do
+    W225 = W225 or {}
+    W225.on = W225.on or {}
+    W225.HELP = {
+        w225_fidget = "PR11 10a: (joiner) a copy's work fidget counts as its work, not a missing posture",
+        w225_reinstall = "PR11 10b: (joiner) a reseat installs the host's state again when ours is off the body",
+        w225_tpose = "PR11 11: (joiner) a copy whose skeleton plays nothing (the T-pose) is repaired",
+        w225_learn_empty = "PR11 12: (joiner) a clip of ours seen playing nothing on a copy is never installed again",
+        w225_trans_cut = "PR11 13: (joiner) a walk transition held too long on a moving copy is cut",
+        w225_combat_feet = "PR11 16: (joiner) a fighting copy's feet move at its real speed (no moonwalk)",
+        w225_walk_feet = "PR11 17: (joiner) a walking copy's feet move at its real speed (no moonwalk)",
+        w225_swing_guard = "PR11 23: (host) an NPC a partner swings at raises its guard",
+        w225_block_pct = "PR11 19: (host) an NPC fighting a partner may block his blow",
+        w225_block_anim = "PR11 21: (host) that block plays the NPC's own block animation",
+        w225_seat_keep = "PR11 22: (joiner) a copy seated by its own engine keeps its seat loop",
+        w225_space = "PR11 26: (joiner) a copy is never written into the local player",
+        w225_hold_drift = "PR11 28: (joiner) a copy's swing hold ends when its host NPC has moved on",
+        w225_block_first = "PR11 27: (joiner) the host NPC's block goes on its copy over the copy's own attack",
+        w225_torso = "PR11 29: (joiner) a stuck arms overlay is stopped",
+        w225_seat_engine = "PR11 40: (joiner) a seat or bed loop goes as ours only on a copy its own engine seated (no T-pose)",
+        w225_trans_bind = "PR11 43: (joiner) a walk transition of ours that plays nothing is cut at once",
+        w225_base_prio = "PR11 45: (joiner) an empty copy's base animation goes in at the engine's own priority",
+        w225_late_stop = "PR11: (joiner) an animation of ours let go unfinished is followed until it ends",
+        w225_slide = "PR11: (joiner) a copy sliding with a gesture on its body is put back in step",
+        w225_queue_cap = "PR11: (joiner) the owner's queue cap counts only its own animations",
+        w225_anim_phase = "PR11: (joiner) a copy's animations wait its own position lag (in step with its walk)",
+        w225_victim_ca = "PR11: (host) a partner's blow on an NPC not yet in a fight lands the game's own way",
+        w225_duel = "Phase 3: local duels -- a joiner's fight with an ordinary enemy runs on the joiner's game (the host's world setting)",
+        w225_carry_out = "Phase 2: (joiner) a copy sits or lies down where its host NPC does, carrying out only that order",
+        w225_keep_seat = "PR11 41: (joiner) a copy seated or lying when it appears keeps its seat",
+        w225_no_clip_bind = "PR11 41b: (joiner) no clip of the mod is started on a copy while its native bind is asked",
+        w225_park = "PR11 11: (joiner) a copy's animation layer is stopped only under a clip of the mod",
+        w225_patience = "PR11: (both) the native writer's heartbeat and bind wait out a slow pipe (10 s / 8 s)",
+        w225_far_npcs = "PR11 24: (host) NPCs far from the host's camera keep moving while a partner plays",
+        w225_pos_lane = "PR11 8: (both) this player's position read goes first in the pipe",
+        w225_copy_lane = "PR11: (both) the copies' own control calls go first in the pipe",
+        w225_death_wait = "PR11 9: (joiner) a death's calls go first, and a second death route waits for the first one's guard lift",
+        w225_quest_combat = "PR11 38: (host) an NPC whose fight the host stops watching is told to the joiner as out of combat",
+    }
+    W225.OFF_BY_DEFAULT = { w225_duel = true }
+    -- the mod file's own switches: what each one sets here
+    W225.APPLY = {
+        w225_keep_seat = function(v) KCD2MP.pr11KeepSeat = v end,
+        w225_no_clip_bind = function(v) KCD2MP.pr11NoClipBeforeBind = v end,
+        w225_park = function(v) KCD2MP.pr11ParkStopAlways = not v end,
+        w225_patience = function(v) KCD2MP.npcNativePatience = v; if KCD2MP_ApplyNativePatience then KCD2MP_ApplyNativePatience() end end,
+        w225_far_npcs = function(v) if KCD2MP_Pr11FarNpcs then KCD2MP_Pr11FarNpcs(v and "on" or "off") end end,
+    }
+    function KCD2MP_W225On(name)
+        local v = W225.on[tostring(name)]
+        if v == nil then return not W225.OFF_BY_DEFAULT[tostring(name)] end
+        return v
+    end
+    local function apply(k, v)
+        W225.on[k] = v
+        local f = W225.APPLY[k]
+        if f then pcall(f, v) end
+    end
+    function KCD2MP_W225Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W225.HELP[k] then
+                local b = (v == "on")
+                if W225.on[k] ~= b then apply(k, b) end
+                n = n + 1
+            end
+        end
+        if n > 0 and not W225.told then
+            W225.told = true
+            local parts = {}
+            for k in pairs(W225.HELP) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W225On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("W225-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W225Set(name, arg)
+        local k = tostring(name)
+        if not W225.HELP[k] then mp_log("W225-TOGGLE unknown switch '" .. k .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log("mp_" .. k .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("W225-TOGGLE mp_" .. k .. " is " .. (KCD2MP_W225On(k) and "on" or "off")); return true end
+        apply(k, v)
+        mp_log("W225-TOGGLE mp_" .. k .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w225_cfg", k .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W225Status()
+        local parts = {}
+        for k in pairs(W225.HELP) do parts[#parts + 1] = "mp_" .. k .. "=" .. (KCD2MP_W225On(k) and "on" or "off") end
+        table.sort(parts)
+        local d = KCD2MP._npcDetachStats or {}
+        mp_log("W225-STATUS " .. table.concat(parts, " ") .. string.format(" | seated kept at the puppet start=%d clips held before the bind=%d clips held off a seated copy=%d seat clips stopped by the park=%d",
+            d.pr11Seat or 0, KCD2MP.pr11ClipHeld or 0, KCD2MP.w225SeatClipHeld or 0, (KCD2MP.w121 and KCD2MP.w121.seatStops) or 0) .. " (the DLL's numbers follow in the agent's log: MP-W225-NATIVE, MP-W225-STATS)")
+        KCD2MP_EmitEvent("w225_status", "")
+        return true
+    end
+    System.AddCCommand("mp_w225_status", "KCD2MP_W225Status()", "WO-225: every WO-225 switch and the DLL's numbers")
+    for k in pairs(W225.HELP) do
+        local fname = "KCD2MP_W225Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W225Set(k, arg) end
+        System.AddCCommand("mp_" .. k, fname .. "(%line)", "WO-225 " .. W225.HELP[k] .. " (default " .. (W225.OFF_BY_DEFAULT[k] and "off" or "on") .. "): mp_" .. k .. " on|off")
+    end
+end
+
 -- ===== WO-217 C / D: a body's loot is live for both; stolen is stolen for both =====
 -- The decided design: NPC bodies are shared and host-authoritative, first come first served; items come out of the one body; the joiner's
 -- take is a request to the host; chests stay per-player. With loot_live on:
@@ -38957,7 +39567,10 @@ do
                     local st = E.lay[name] or { n = 0, at = -1e9, deadSince = os.clock() }
                     E.lay[name] = st
                     -- mp_ragdoll_once: a body seen dead for under 4 s, or ragdolled under 4 s ago, is the game's (and WO-195's) to lay down
-                    local fresh = KCD2MP_W221On("ragdoll_once") and ((os.clock() - (st.deadSince or -1e9)) < 4.0
+                    -- WO-224 D (mp_w224_death): nine seconds, not four -- the game's own ragdoll request stands that long before the
+                    -- script's physics ragdoll is thrown at a body near this player (KCD2MP_W195Ragdoll's rule, the agent's last try)
+                    local w224 = KCD2MP_W224On and KCD2MP_W224On("w224_death")
+                    local fresh = (KCD2MP_W221On("ragdoll_once") or w224) and ((os.clock() - (st.deadSince or -1e9)) < (w224 and 9.0 or 4.0)
                         or (os.clock() - (W221.ragdolledAt[name] or -1e9)) < 4.0)
                     if fresh and up and up > 0.9 then W221.ragdollStats.waitedFresh = W221.ragdollStats.waitedFresh + 1 end
                     if up and up > 0.9 and not hidden and not fresh and os.clock() - st.at >= (st.n < 6 and 3 or 15) then

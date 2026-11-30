@@ -70,13 +70,13 @@ public static partial class Protocol
     public const byte CrimeAskReport = 1, CrimeAskOutcome = 2, CrimeAskResync = 3, CrimeAskEndFights = 4, CrimeAskClear = 5,   // WO-212: "clear" | "off" | "on"
                       CrimeAskHorse = 6;   // WO-214: "<x> <y> <z> <rot> here|ridden|gone", this player's called horse
     /// <summary>WO-212: the native op that releases the input filter "no_inventory".</summary>
-    public const byte Wo212OpInputFilter = 240;   // fixed-soul build: 150-153 are the official WO-215's
+    public const byte Wo212OpInputFilter = 250;   // fixed-soul build: 150-153 are the official WO-215's
     /// <summary>Fixed-soul build: the own figure's copy follows the local player (native fs_self.h).</summary>
-    public const byte FsOpSelf = 241;
+    public const byte FsOpSelf = 251;
     /// <summary>Fixed-soul build: a body's attachment names, comma-joined.</summary>
-    public const byte FsOpAttachNames = 242;
+    public const byte FsOpAttachNames = 252;
     /// <summary>Fixed-soul build: the own voice preset (0 off .. 4), native fs_voice.h.</summary>
-    public const byte FsOpVoice = 243;
+    public const byte FsOpVoice = 253;
     // ---- host kinds (APPEND-ONLY) ----
     public const byte CrimeHostJudged = 1, CrimeHostStop = 2, CrimeHostPursue = 3, CrimeHostRecord = 4,
                       CrimeHostHorses = 5, CrimeHostCleared = 6, CrimeHostMode = 7, CrimeHostShops = 8,

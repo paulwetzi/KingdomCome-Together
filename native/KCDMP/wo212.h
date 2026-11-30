@@ -10,8 +10,8 @@
 
 namespace kcdmp::wo212 {
 
-// [op][mode] mode 0 = release the filter, 1 = set it (a live test of the release). Reply [result]. 240: the official ops use 140-215.
-constexpr uint8_t kOpInputFilter = 240;
+// [op][mode] mode 0 = release the filter, 1 = set it (a live test of the release). Reply [result]. 250: the official ops use 140-247.
+constexpr uint8_t kOpInputFilter = 250;
 constexpr uint8_t kResultRefused = 0, kResultDone = 1, kResultFault = 2;
 
 } // namespace kcdmp::wo212

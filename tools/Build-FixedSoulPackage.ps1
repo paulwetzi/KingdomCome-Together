@@ -3,15 +3,15 @@
 # content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 <#
 .SYNOPSIS
-    Builds the fixed-soul overlay (the official main as of 0.65.2 plus this fork) for an official 0.63.9 install:
-    release\FixedSoul and release\KCT-FixedSoul-0.65.2.zip. Both PCs must get the SAME zip: its build id is part of the connection check.
+    Builds the fixed-soul overlay (the official main as of 0.65.6 plus this fork) for an official 0.63.9 install:
+    release\FixedSoul and release\KCT-FixedSoul-0.65.6.zip. Both PCs must get the SAME zip: its build id is part of the connection check.
 #>
 [CmdletBinding()]
-param([string] $BuildId = 'fixedsoul-0.65.2-19')
+param([string] $BuildId = 'fixedsoul-0.65.6-1')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'release\FixedSoul'
-$zip = Join-Path $root 'release\KCT-FixedSoul-0.65.2.zip'
+$zip = Join-Path $root 'release\KCT-FixedSoul-0.65.6.zip'
 
 [IO.File]::WriteAllText((Join-Path $root 'BUILD_ID'), $BuildId, (New-Object Text.UTF8Encoding($false)))
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Build-And-Install-Mod.ps1') -NoInstall

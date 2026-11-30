@@ -8,7 +8,7 @@
 namespace kcdmp::fsvoice {
 
 // [op][preset:1] 0 off (Henry as recorded), 1 a woman, 2 a woman brighter, 3 a woman warmer, 4 deeper. Reply [armed 0/1].
-constexpr uint8_t kOpVoice = 243;
+constexpr uint8_t kOpVoice = 253;
 void set_preset(int p);   // the research verb "voice <n>" (and the op): logs the counters too
 void research_tune(const char* p, const char* rest);   // the research verb "vtune <P> <Q> [lift]" | "vtune off"
 

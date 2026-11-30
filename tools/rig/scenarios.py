@@ -1371,6 +1371,12 @@ def s_defence(r, attackers=1, swings=40, secs=float(os.environ.get('KCDMP_RIG_DE
             finally:
                 try: g.release_all()
                 except BaseException: pass
+        cf = None
+        if os.environ.get('KCDMP_RIG_W224_CHAIN_FRAME'):
+            # WO-224 B: a frame pair when a copy's chain step starts; the host first on a clear spot beside the fight
+            frame_prep(bandits[0])
+            import scen224
+            cf = scen224.chain_framer(r, mb, 'def%d' % attackers)
         th = threading.Thread(target=defender, daemon=True); th.start()
         t0 = last = time.time()
         while time.time() - t0 < secs:
@@ -1381,6 +1387,7 @@ def s_defence(r, attackers=1, swings=40, secs=float(os.environ.get('KCDMP_RIG_DE
                 last = time.time()
             time.sleep(2)
         stop.set(); th.join(timeout=10)
+        if cf: sent['chain_frames'] = cf.stop()
         for i, b in enumerate(bandits): r.a.lua(STOP % (b, i))
         for c in (r.a, r.b): c.stop_keep()
         time.sleep(2)
@@ -4126,12 +4133,16 @@ def run(name, args):
     if plan is None: plan = scen223.plans(r, name, args)
     import scen223e   # WO-223 Part E: the regression scenes
     if plan is None: plan = scen223e.plans(r, name, args)
+    import scen224   # WO-224: grabs in step
+    if plan is None: plan = scen224.plans(r, name, args)
+    import scen225   # WO-225: copies that sit and sleep
+    if plan is None: plan = scen225.plans(r, name, args)
     if plan is None: raise SystemExit('unknown scenario ' + name)
     for nm, fn in plan:
         # 'long' runs independent checks: one failing does not stop the next (a failed join does)
         if not r.step(nm, fn) and (name not in ('long', 'joinscene', 'joinfight', 'e2pair', 'c1pair', 'e2twinpair', 's1pair', 'smoke', 's1front',
                                                'c1fight', 'c2tavern', 'convboth', 'convday', 'convtimed', 'smoke2', 'awake', 'soak2', 'convscene', 'c1x', 'probefight', 'probetavern', 'village', 'defence', 'loot5', 'convforced', 'convforcedj',
-                                               'idle_check', 'toggle_live', 'convvote_both', 'fight10', 'w211misc', 'w213session', 'w213walk', 'w214away', 'w214hostkills', 'w214draws', 'w215a0', 'w215tune', 'w215scenes', 'w215lead', 'w215ghost', 'w216a', 'w216split', 'w216ambush', 'w216road', 'w216outfits', 'w216ride', 'w216brawl', 'w216scenes') and name not in scen217.CONTINUE_ON_FAIL and name not in scen218.CONTINUE_ON_FAIL and name not in scen220.CONTINUE_ON_FAIL and name not in scen222.CONTINUE_ON_FAIL and name not in scen223.CONTINUE_ON_FAIL and name not in scen223e.CONTINUE_ON_FAIL
+                                               'idle_check', 'toggle_live', 'convvote_both', 'fight10', 'w211misc', 'w213session', 'w213walk', 'w214away', 'w214hostkills', 'w214draws', 'w215a0', 'w215tune', 'w215scenes', 'w215lead', 'w215ghost', 'w216a', 'w216split', 'w216ambush', 'w216road', 'w216outfits', 'w216ride', 'w216brawl', 'w216scenes') and name not in scen217.CONTINUE_ON_FAIL and name not in scen218.CONTINUE_ON_FAIL and name not in scen220.CONTINUE_ON_FAIL and name not in scen222.CONTINUE_ON_FAIL and name not in scen223.CONTINUE_ON_FAIL and name not in scen223e.CONTINUE_ON_FAIL and name not in scen224.CONTINUE_ON_FAIL and name not in scen225.CONTINUE_ON_FAIL
                                               or nm == 'join' or r.steps[-1]['reason'] == 'copy-exited'): break   # a game gone ends the run
     return r.finish()
 

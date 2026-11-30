@@ -12,10 +12,10 @@
 namespace kcdmp::fsself {
 
 // [op][on:1][nameLen:1][name] -- on 1: follow the player with the copy of that name (bound now, or as soon as it exists); 0: stop.
-// Reply [state]: 0 off, 1 following (bound), 2 waiting for the body. 241: the official ops use 140-215, the fork's keys op is 240.
-constexpr uint8_t kOpSelf = 241;
+// Reply [state]: 0 off, 1 following (bound), 2 waiting for the body. 251: the official ops use 140-247, the fork's keys op is 240.
+constexpr uint8_t kOpSelf = 251;
 // [op][nameLen:1][name] -- the attachment names of that body's character, comma-joined (reply text, at most ~3 KB).
-constexpr uint8_t kOpAttachNames = 242;
+constexpr uint8_t kOpAttachNames = 252;
 void research_set(const char* name);   // the research verb "self <body>|off"
 void research_ahead(float m);          // the research verb "selfahead <m>" (0 = in place)
 void research_twin(bool on);           // the research verb "twinlook on|off": the dialogue stand-in remade from the copy

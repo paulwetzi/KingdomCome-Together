@@ -4,6 +4,7 @@
 #include "wo202.h"
 #include "wo202_rules.h"
 #include "npc_drive.h"
+#include "wo225.h"
 #include "wo216.h"
 #include "wo217.h"
 #include "wo187.h"
@@ -31,6 +32,8 @@
 #include "holders.h"
 #include "wo221.h"
 #include "wo223.h"
+#include "wo132.h"   // PR11 30: the copy's engagement in the local player's fight
+#include "wo208.h"   // PR11 30: the duel's asks, the owner's pause
 
 #include <windows.h>
 #include <atomic>
@@ -354,6 +357,12 @@ struct Puppet {
     std::string key, name;
     uint32_t eid = 0;
     void*    ent = nullptr;
+    bool     pr11Duel = false;                                   // PR11 30: a local duel -- its own brain moves it here
+    double   pr11DuelWant = -1, pr11DuelLost = -1, pr11DuelAt = 0, pr11DuelCheck = 0, pr11DuelCalm = -1;
+    double   pr11DuelBlockUntil = 0;                             // PR11 32: no new duel before this (the host took it back, or one just ended)
+    double   pr11DuelLeftAt = -1e9;                              // PR11 33: its own brain last walked out of a duel here
+    double   pr11DuelCheckLogged = -1e9;                         // PR11 34: "no duel: the host has not answered" last told
+    int      pr11DuelLeftN = 0;                                  //          how many times within a minute
     uint64_t wuid = 0;
     float    anchor[3]{};
     double   delay = 0.12;
@@ -444,6 +453,13 @@ void drop(std::unordered_map<std::string, Puppet>::iterator it, uint8_t reason, 
     wo215::route_release(it->second.eid, "dropped");                  // WO-215 A: its movement request ends with it
     bodydrive::release(it->second.eid, "dropped");                    // WO-221 C: a driven copy's request ends with it
     holders::forget(it->second.eid);
+    if (it->second.pr11Duel) {   // PR11 30: a copy dropped mid-duel -- its brain paused again, the owner back
+        it->second.pr11Duel = false;
+        wo208::pr11_duel_mind(it->second.eid, false, "joiner");   // PR11 33
+        wo208::pr11_set_duel(it->second.eid, false);
+        wo208::pr11_push_ask(wo208::kPr11AskDuelOff, it->second.name);
+        logf("PR11-30 duel end npc=%s: the copy was dropped (%s)", it->second.name.c_str(), reason_name(reason));
+    }
     if (tell) notify_drop(reason, it->second.name);
     if (reason == kNotLiving) {   // WO-147: remembered for the hit gate (a ragdoll is a moment, not a release)
         const double t = now_s();
@@ -1326,6 +1342,14 @@ void tick() {
     const bool holdAll = g_holdAll.load(std::memory_order_relaxed);
 
     uint16_t writing = 0;
+    // PR11 26 (joiner, 17.11: "the enemy walks through me in a fight, then steps back, jerking the camera"): the host's NPC closes on
+    // where the joiner's figure WAS (the figure, the stream and the copy each run ~100+ ms behind), so the copy's written position lands
+    // inside the local player -- the game pushes him out and the camera jerks. A copy is never written closer than the personal space
+    // (65 cm; mp_w225_space) to the local player: it stops at the edge, along the line it came from.
+    const int s_spaceCm = wo225::on(wo225::kBitSpace) ? 65 : 0;   // WO-225: mp_w225_space (PR11 26), 65 cm
+    static uint32_t s_spaceN = 0;
+    float pr11Pp[3]{};
+    const bool pr11PpOk = s_spaceCm > 0 && kcdmp::actions::player_position(pr11Pp);
     for (auto it = g_bound.begin(); it != g_bound.end();) {
         Puppet& p = it->second;
         auto sIt = g_streams.find(p.key);
@@ -1361,10 +1385,127 @@ void tick() {
         // picked up) has LOCAL coordinates: never written until it is free.
         void* parent = nullptr;
         const bool parented = get_parent(e, &parent) && parent != nullptr;
+        // PR11 30 (17.11, "rebuild the fight"): the local duel. A copy whose host NPC fights only this player (the mirror holds him,
+        // the copy is engaged in his fight), alive and within 10 m, runs its OWN brain here: its steps, swings, blocks and reactions
+        // are this engine's, against him, with no stream lag. While the duel lasts this writer writes nothing (the owner installs
+        // nothing, wo208), health and death still come from the host. It ends when the host NPC stops fighting him (2 s), dies,
+        // or the copy wanders 8 m from its host NPC or 18 m from him -- the stream then blends it back. its WO-225 switch (mp_w225_status).
+        const int s_duel = wo225::on(wo225::kBitDuel) ? 1 : 0;   // WO-225: mp_w225_duel (the host's world setting)
+        if (s_duel == 1 && !p.beast) {
+            if (now - p.pr11DuelCheck >= 0.25) {
+                p.pr11DuelCheck = now;
+                float bp[3]{}, pp[3]{};
+                const bool haveBp = read_pos(e, bp);
+                const bool havePp = kcdmp::actions::player_position(pp);
+                const float pdist = (haveBp && havePp) ? std::sqrt((bp[0] - pp[0]) * (bp[0] - pp[0]) + (bp[1] - pp[1]) * (bp[1] - pp[1])) : 999.0f;
+                float leash = 0.0f;
+                if (haveBp && s.n > 0) {
+                    const RingSample& a = s.ring[s.n - 1];
+                    leash = std::sqrt((a.x - bp[0]) * (a.x - bp[0]) + (a.y - bp[1]) * (a.y - bp[1]));
+                }
+                const bool alive = (s.flags & (0x01 | 0x02 | 0x10)) == 0 && !wo210kd::held_down(p.eid);
+                const bool holdsPlayer = wo209::mirror_holds_player(p.eid) && wo132::engaged(p.eid);
+                if (!p.pr11Duel) {
+                    wo208::pr11_release_take(p.eid);   // PR11 32: a late word of the host's for a duel already over
+                    bool want = alive && holdsPlayer && !parented && pdist < 10.0f && leash < 6.0f && now >= p.pr11DuelBlockUntil;
+                    if (want && !wo208::pr11_host_ok()) {   // PR11 34: a host on the original mod never takes the duel's frames
+                        want = false;
+                        static int s_noHostLogs = 0;
+                        if (s_noHostLogs < 20 && now - p.pr11DuelCheckLogged > 30.0) {
+                            ++s_noHostLogs; p.pr11DuelCheckLogged = now;
+                            logf("PR11-34 npc=%s fights this player, but no duel here: the host has not answered the hello (not this fork?) -- the stream drives it",
+                                 p.name.c_str());
+                        }
+                    }
+                    if (!want) p.pr11DuelWant = -1;
+                    else if (p.pr11DuelWant < 0) p.pr11DuelWant = now;
+                    else if (now - p.pr11DuelWant >= 0.4) {
+                        p.pr11Duel = true; p.pr11DuelAt = now; p.pr11DuelLost = -1; p.pr11DuelCalm = -1;
+                        // PR11 32: its own combat AI on -- the engagement (WO-132) switched it off while the stream drove it, and the writer
+                        // (which would hold it off) writes nothing while the duel lasts
+                        const bool autoOn = motion::pr11_npc_automation(p.eid, true);
+                        if (!autoOn) logf("PR11-32 duel npc=%s: its combat automation could not be switched on (no combat actor yet)", p.name.c_str());
+                        wo208::pr11_duel_mind(p.eid, true, "joiner");   // PR11 33: it fights -- no flight, no murder seen at its mates' bodies
+                        wo208::pr11_set_duel(p.eid, true);
+                        wo208::pr11_push_ask(wo208::kPr11AskDuelOn, p.name);
+                        logf("PR11-30 duel start npc=%s eid=0x%X %.1f m from the player, %.1f m from its host NPC -- its own brain fights him here", p.name.c_str(), p.eid, pdist, leash);
+                    }
+                } else {
+                    // PR11 30f: the host's brain runs again during the duel (30b was for its paused brain), so its hold is real once more:
+                    // the host NPC turned to another (the host player's blows took its aggro, or this player is down) ends the duel in 2 s.
+                    // The copy's own brain out of combat mode for 5 s ends it too.
+                    wo208::pr11_duel_armed_tick(p.eid, p.name.c_str());   // PR11 37: an armed player -- its brain fights armed
+                    if (!holdsPlayer) { if (p.pr11DuelLost < 0) p.pr11DuelLost = now; } else p.pr11DuelLost = -1;
+                    bool cmOn = true;
+                    const bool cmRead = motion::combat_mode_of(p.eid, &cmOn);
+                    if (cmRead && !cmOn) { if (p.pr11DuelCalm < 0) p.pr11DuelCalm = now; } else p.pr11DuelCalm = -1;
+                    // PR11 32: the host said its player took the NPC's aggro (his blow, or its brain turned to him) -- at once, not 2 s later
+                    const bool released = wo208::pr11_release_take(p.eid);
+                    // PR11 39 (21.11, group fights: a waiting attacker is out of combat mode while its mates fight -- its duel ended after
+                    // 5 s, its weapon went away, a new duel drew it again, round and round): while its host NPC still fights this player,
+                    // its own calm ends the duel only after 30 s
+                    const double calmS = holdsPlayer ? 30.0 : 5.0;
+                    const char* why = released ? "the host player took its aggro (the host's word)" :
+                                      !alive ? "the host NPC is down or dead" : parented ? "carried" : pdist >= 18.0f ? "18 m from the player" :
+                                      (p.pr11DuelLost >= 0 && now - p.pr11DuelLost >= 2.0) ? "its host NPC fights another now" :
+                                      (p.pr11DuelCalm >= 0 && now - p.pr11DuelCalm >= calmS) ?
+                                          (holdsPlayer ? "its own brain left the fight (30 s out of combat mode, its host NPC still on this player)"
+                                                       : "its own brain left the fight (5 s out of combat mode)") : nullptr;
+                    if (why) {
+                        p.pr11Duel = false; p.pr11DuelWant = -1;
+                        // PR11 33: its own brain walked out of the fight here (out of combat mode, or 18 m off with the player near where it
+                        // started) -- the host's brain has it again and the next duel waits: 15 s, 45 s after a second such end within a
+                        // minute (20.11: the copy fled, the host brain ran it back, a new duel, it fled again -- round and round)
+                        const bool calm = !released && alive && (p.pr11DuelCalm >= 0 && now - p.pr11DuelCalm >= calmS);
+                        const bool wandered = !released && alive && pdist >= 18.0f && leash < 6.0f;
+                        double block = released ? 6.0 : 2.0;   // PR11 32: the mirror's word lags the host's -- no restart on it
+                        if (calm || wandered) {
+                            p.pr11DuelLeftN = (now - p.pr11DuelLeftAt < 60.0) ? p.pr11DuelLeftN + 1 : 1;
+                            p.pr11DuelLeftAt = now;
+                            block = p.pr11DuelLeftN >= 2 ? 45.0 : 15.0;
+                        }
+                        p.pr11DuelBlockUntil = now + block;
+                        motion::pr11_npc_automation(p.eid, false);   // PR11 32: as the writer left it (its frame gives it back when no hold wants it)
+                        wo208::pr11_duel_mind(p.eid, false, "joiner");
+                        wo208::pr11_set_duel(p.eid, false);
+                        wo208::pr11_push_ask(wo208::kPr11AskDuelOff, p.name);
+                        p.blendPending = true;
+                        logf("PR11-30 duel end npc=%s after %.1f s: %s (%.1f m from its host NPC) -- the stream takes it back; no new duel for %.0f s", p.name.c_str(),
+                             now - p.pr11DuelAt, why, leash, block);
+                    }
+                }
+            }
+            if (p.pr11Duel) {
+                p.haveLast = false;
+                p.havePrev = false;
+                p.blendPending = true;
+                if (now - p.winStart >= kPullWindowS) pull_flush(p, now);
+                ++it;
+                continue;
+            }
+        }
         // WO-187 B2: a hold already running ends when the host's NPC breaks into a run (the stream moves on without the copy)
         if (now < p.holdUntil && wo187::chase_follow_on() && stream_speed(s) >= wo187rules::kChaseFollowMps) {
             p.holdUntil = now;
             c_chaseEnded.fetch_add(1, std::memory_order_relaxed);
+        }
+        // PR11 28 (joiner, 17.11 14:17-14:25: "it stood still instead of staying at the player, above all with the attack/defence icons
+        // and in my combos" -- swing holds of 1.8-4.5 s while the host's NPC stepped around the fight at walking pace, then resumes of
+        // 1-5 m): a hold ends as soon as the host's NPC is its WO-225 switch (mp_w225_status) from the held body -- the writer blends it back
+        if (now < p.holdUntil && s.n > 0) {
+            const int s_driftCm = wo225::on(wo225::kBitHoldDrift) ? 80 : 0;   // WO-225: mp_w225_hold_drift (PR11 28), 80 cm
+            float bp[3];
+            if (s_driftCm > 0 && read_pos(e, bp)) {
+                const RingSample& a = s.ring[s.n - 1];
+                const float dx = a.x - bp[0], dy = a.y - bp[1];
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d * 100.0f > s_driftCm) {
+                    p.holdUntil = now;
+                    static uint32_t s_n = 0;
+                    if (++s_n <= 40 || s_n % 200 == 0)
+                        logf("PR11-28 npc=%s hold ended: its host NPC is %.0f cm away -- the writer takes it back [n=%u]", p.name.c_str(), d * 100.0f, s_n);
+                }
+            }
         }
         // WO-209 (the owner's village runs: copies held at a seat while their host NPC walked off, one 46 m away most of a run): an activity
         // hold whose host NPC is kActivityDriftM from the body for kActivityDriftS ends -- the row that would have ended it was lost or
@@ -1674,6 +1815,22 @@ void tick() {
             if (sp > 0.001f && segMps > 0.001f) { p.velX *= segMps / sp; p.velY *= segMps / sp; }
             p.speedMps = segMps;
         }
+        // PR11 26: never inside the local player
+        if (pr11PpOk && !p.beast && !motion::is_avatar_eid(p.eid)) {
+            const float r = s_spaceCm / 100.0f;
+            float dx = pose[0] - pr11Pp[0], dy = pose[1] - pr11Pp[1];
+            const float dz = std::fabs(pose[2] - pr11Pp[2]);
+            float d = std::sqrt(dx * dx + dy * dy);
+            if (d < r && dz < 1.6f) {
+                if (d < 0.01f && p.haveLast) { dx = p.last[0] - pr11Pp[0]; dy = p.last[1] - pr11Pp[1]; d = std::sqrt(dx * dx + dy * dy); }
+                if (d >= 0.01f) {
+                    pose[0] = pr11Pp[0] + dx / d * r;
+                    pose[1] = pr11Pp[1] + dy / d * r;
+                    if (++s_spaceN <= 40 || s_spaceN % 500 == 0)
+                        logf("PR11-26 npc=%s written %.0f cm from the local player -> kept at %d cm [n=%u]", p.name.c_str(), d * 100.0f, s_spaceCm, s_spaceN);
+                }
+            }
+        }
         if (!write_one(p, e, pose, &wrote)) {
             if (!g_announcedFault) { g_announcedFault = true; logf("MP-NPCWRITE npc=%s engine call FAULTED", p.name.c_str()); }
             disarm("an engine call faulted inside the per-frame write");
@@ -1775,6 +1932,18 @@ bool physics_status(void* e, PhysicsStatus* out) {
 bool is_bound_eid(uint32_t eid) {
     if (!eid) return false;
     for (const auto& kv : g_bound) if (kv.second.eid == eid) return true;
+    return false;
+}
+
+bool render_lag_s(uint32_t eid, double* s) {
+    if (!eid || !s) return false;
+    for (const auto& kv : g_bound) {
+        if (kv.second.eid != eid) continue;
+        const double lag = kv.second.delay + kv.second.lateApplied;
+        if (!(lag >= 0.0) || lag > 2.0) return false;   // also NaN
+        *s = lag;
+        return true;
+    }
     return false;
 }
 
